@@ -79,18 +79,22 @@ collect() { # file, folder of the file it was copied from
         -exec install -m 644 {} "$support/licenses/$(basename "$(dirname "$keg")")-$(basename "$keg").txt" \; 2>/dev/null || true
       collect "$libraries/$name" "$(dirname "$(readlink -f "$source")")"
     fi
-    install_name_tool -change "$reference" "@rpath/$name" "$1" 2>/dev/null
+    install_name_tool -change "$reference" "@rpath/$name" "$1"
   done
 }
 collect "$support/bin/npservice" "$backend"
 collect "$support/bin/npclient" "$backend"
+for program in "$app/Contents/MacOS/npgui" "$login/Contents/MacOS/npauth"; do
+  collect "$program" "$backend"
+  install_name_tool -add_rpath "/Library/Application Support/NusaProtect/lib/gpclient" "$program"
+done
 for library in "$libraries"/*.dylib; do
-  install_name_tool -id "@rpath/$(basename "$library")" -add_rpath @loader_path "$library" 2>/dev/null
+  install_name_tool -id "@rpath/$(basename "$library")" -add_rpath @loader_path "$library"
 done
 for program in "$support/bin/npservice" "$support/bin/npclient"; do
   # Only the packaged folder may supply libraries to a root program.
   otool -l "$program" | awk '/LC_RPATH/ { r=1 } r && $1 == "path" { print $2; r=0 }' | while read -r path; do
-    case "$path" in @executable_path/*) ;; *) install_name_tool -delete_rpath "$path" "$program" 2>/dev/null ;; esac
+    case "$path" in @executable_path/*) ;; *) install_name_tool -delete_rpath "$path" "$program" ;; esac
   done
 done
 install -m 644 "$root/LICENSE" "$support/licenses/NusaProtect-GPL-3.0.txt"

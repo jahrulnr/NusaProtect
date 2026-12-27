@@ -330,8 +330,14 @@ jobs:
           node-version: 22
           cache: pnpm
       - name: Install build dependencies
+        # Homebrew no longer builds packages for Intel, and compiling an
+        # upgrade takes hours, so Intel keeps the versions of the runner image.
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: ${{ matrix.arch == 'x86_64' && '1' || '' }}
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           brew install autoconf automake gettext libtool pkgconf gnutls libxml2 lz4
+          brew list --versions gnutls nettle libtasn1 p11-kit gmp libxml2 lz4 gettext
           echo "$(brew --prefix gettext)/bin" >> "$GITHUB_PATH"
           echo "ACLOCAL_PATH=$(brew --prefix gettext)/share/aclocal" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$(brew --prefix libxml2)/lib/pkgconfig:$(brew --prefix gnutls)/lib/pkgconfig" >> "$GITHUB_ENV"
