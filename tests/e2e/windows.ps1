@@ -77,6 +77,16 @@ function Show-Logs {
     if (Test-Path $log) { Write-Host "==> $log"; Get-Content $log -Tail 60 | Write-Host }
   }
   Get-NetworkState | Write-Host
+  Get-CimInstance Win32_Process -Filter "Name='npgui.exe' OR Name='msedgewebview2.exe'" |
+    ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)`n    $($_.CommandLine)" } | Write-Host
+  # The whole screen, in case the app itself cannot be asked.
+  Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+  $size = [Windows.Forms.SystemInformation]::VirtualScreen
+  $picture = [Drawing.Bitmap]::new($size.Width, $size.Height)
+  try {
+    [Drawing.Graphics]::FromImage($picture).CopyFromScreen($size.Location, [Drawing.Point]::Empty, $size.Size)
+    $picture.Save((Join-Path (Resolve-Path $Screenshots) 'failure.png'))
+  } catch { Write-Host "No picture of the screen: $_" }
 }
 
 $address = (Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | Select-Object -First 1).IPv4Address.IPAddress
@@ -142,9 +152,7 @@ try {
   App 'shot', (Join-Path $Screenshots 'app-4-after-crash.png')
   Ok 'the app finds the restarted service by itself'
 
-  App 'key', 'Enter'
-  App 'wait', 'Sign in'
-  App 'type', 'correct horse'
+  # The app kept the session, so it asks for no password this time.
   App 'key', 'Enter'
   App 'wait', 'Connected'
   App 'key', 'Tab'
