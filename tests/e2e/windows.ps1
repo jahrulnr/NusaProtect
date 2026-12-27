@@ -89,7 +89,8 @@ function Show-Logs {
   } catch { Write-Host "No picture of the screen: $_" }
 }
 
-$address = (Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | Select-Object -First 1).IPv4Address.IPAddress
+$outside = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).InterfaceIndex
+$address = (Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $outside | Select-Object -First 1).IPAddress
 $hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
 Add-Content $hosts "`r`n$address $name"
 $gitBash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
