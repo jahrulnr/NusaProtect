@@ -75,7 +75,7 @@ impl PatchChecks {
     // Reading status never searches Windows Update. Missing/unreadable data is due immediately.
     let status = tokio::task::spawn_blocking({
       let stop = stop.clone();
-      move || helper("--patch-status", None, stop)
+      move || run(stop, gphip::patch_status)
     })
     .await;
     let mut next = match status {
@@ -132,9 +132,12 @@ fn now() -> u64 {
     .as_secs()
 }
 fn start(after: Option<u64>, stop: CancellationToken) -> tokio::task::JoinHandle<anyhow::Result<Option<u64>>> {
-  tokio::task::spawn_blocking(move || helper("--refresh-patches", after, stop))
+  tokio::task::spawn_blocking(move || run(stop, |commands| gphip::refresh_patches(commands, after)))
 }
-fn helper(command: &str, after: Option<u64>, stop: CancellationToken) -> anyhow::Result<Option<u64>> {
+fn run(
+  stop: CancellationToken,
+  search: impl FnOnce(&CollectorCommands<'_>) -> std::io::Result<Option<u64>>,
+) -> anyhow::Result<Option<u64>> {
   let budget = CollectionBudget::new(SEARCH_TIMEOUT);
   let check = || {
     if stop.is_cancelled() {
@@ -145,15 +148,5 @@ fn helper(command: &str, after: Option<u64>, stop: CancellationToken) -> anyhow:
     }
     budget.check()
   };
-  let path = std::env::current_exe()?.with_file_name("gp-posture.exe");
-  let after = after.map(|after| after.to_string());
-  let mut args = vec![command];
-  if let Some(after) = &after {
-    args.push(after);
-  }
-  let output = CollectorCommands::new(&check)
-    .run_executable(&path, &args)?
-    .ok_or_else(|| anyhow::anyhow!("Windows posture helper is unavailable"))?;
-  anyhow::ensure!(output.status.success(), "Windows posture helper failed");
-  Ok(serde_json::from_slice(&output.stdout)?)
+  Ok(search(&CollectorCommands::new(&check))?)
 }

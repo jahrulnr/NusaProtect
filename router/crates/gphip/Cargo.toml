@@ -21,5 +21,6 @@ xmltree.workspace = true
 uzers.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+base64.workspace = true
 windows = { version = "0.62", features = ["Win32_Networking_ActiveDirectory", "Win32_System_SystemInformation"] }
 log.workspace = true

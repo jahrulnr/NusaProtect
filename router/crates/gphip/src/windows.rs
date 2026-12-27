@@ -1,17 +1,47 @@
-//! Public JSON adapter and native Windows host identity.
+//! Native Windows posture and host identity.
 use super::windows_report::WindowsReport;
+use base64::Engine;
 use gpapi::{collection::CollectionControl, process::collection::CollectorCommands};
 use std::io;
 
-pub(super) fn collect(commands: &CollectorCommands<'_>, control: &dyn CollectionControl) -> io::Result<WindowsReport> {
-  let helper = gpapi::windows::application_directory()?.join("gp-posture.exe");
+/// Upstream reads these facts with a separate program that is not free software.
+/// NusaProtect asks Windows itself, through the PowerShell that ships with it.
+fn posture(commands: &CollectorCommands<'_>, mode: &str, after: Option<u64>) -> io::Result<Vec<u8>> {
+  let script = format!(
+    "$Mode = '{mode}'\n$After = {}\n{}",
+    after.unwrap_or(0),
+    include_str!("windows_posture.ps1")
+  );
+  let encoded = base64::engine::general_purpose::STANDARD
+    .encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
   let output = commands
-    .run_executable(&helper, &[])?
-    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Windows posture helper is not installed"))?;
+    .run(
+      r"WindowsPowerShell\v1.0\powershell",
+      &["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded],
+    )?
+    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Windows PowerShell is not available"))?;
   if !output.status.success() {
-    return Err(io::Error::other("Windows posture collection failed"));
+    let reason = String::from_utf8_lossy(&output.stderr);
+    return Err(io::Error::other(format!(
+      "Windows posture collection failed: {}",
+      reason.trim()
+    )));
   }
-  let report: WindowsReport = serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
+  Ok(output.stdout)
+}
+
+/// When Windows Update was last searched for missing updates.
+pub fn patch_status(commands: &CollectorCommands<'_>) -> io::Result<Option<u64>> {
+  serde_json::from_slice(&posture(commands, "status", None)?).map_err(io::Error::other)
+}
+
+/// Searches again, unless a result newer than `after` exists.
+pub fn refresh_patches(commands: &CollectorCommands<'_>, after: Option<u64>) -> io::Result<Option<u64>> {
+  serde_json::from_slice(&posture(commands, "refresh", after)?).map_err(io::Error::other)
+}
+
+pub(super) fn collect(commands: &CollectorCommands<'_>, control: &dyn CollectionControl) -> io::Result<WindowsReport> {
+  let report: WindowsReport = serde_json::from_slice(&posture(commands, "report", None)?).map_err(io::Error::other)?;
   for category in &report.unavailable {
     log::warn!("Windows HIP data unavailable: {category}");
   }

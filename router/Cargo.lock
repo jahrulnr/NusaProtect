@@ -2228,6 +2228,7 @@ version = "3.8.0"
 dependencies = [
  "anyhow",
  "askama",
+ "base64 0.23.1",
  "chrono",
  "gpapi",
  "log",

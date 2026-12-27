@@ -22,6 +22,8 @@ mod sentinel_unix;
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::{patch_status, refresh_patches};
 #[cfg(any(windows, test))]
 mod windows_report;
 
