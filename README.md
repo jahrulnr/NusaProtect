@@ -6,6 +6,8 @@
 
 An open-source GlobalProtect VPN client for Linux, Windows and macOS, with its own CLI and background service.
 
+<img src="docs/interface.png" alt="The NusaProtect window: not connected, connected, settings, and connected in dark mode">
+
 </div>
 
 > **Disclaimer:** This is an unofficial third-party client and is not affiliated with or endorsed by Palo Alto Networks. GlobalProtect is a registered trademark of Palo Alto Networks.
