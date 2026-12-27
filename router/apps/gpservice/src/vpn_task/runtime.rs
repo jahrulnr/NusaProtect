@@ -283,8 +283,10 @@ fn prepare_tunnel(input: TunnelInput, cancellation: &CancellationToken) -> anyho
       (builder, Some(script_tun))
     }
   };
+  let server = member.gateway.server().to_owned();
   let vpn = Arc::new(
     builder
+      .certificate_verifier(move |chain| gpapi::utils::verify_server_certificates(&server, chain))
       .user_agent(args.user_agent())
       .os(args.openconnect_os())
       .os_version(args.os_version())

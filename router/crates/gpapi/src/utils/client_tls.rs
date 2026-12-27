@@ -56,6 +56,25 @@ pub(super) fn identity_client_builder(
   Ok(super::request::client_builder().tls_backend_preconfigured(config))
 }
 
+/// Checks the certificates of a server the way sign-in does, for connections
+/// that another TLS library makes. `server` is an address or URL.
+pub fn verify_server_certificates(server: &str, chain: &[Vec<u8>]) -> Result<(), String> {
+  let url = super::normalize_server(server).map_err(|error| error.to_string())?;
+  let url = url::Url::parse(&url).map_err(|error| error.to_string())?;
+  let host = url.host_str().ok_or("The server has no name")?;
+  let name = ServerName::try_from(host.trim_matches(['[', ']'])).map_err(|error| error.to_string())?;
+  let mut certificates = chain
+    .iter()
+    .map(|certificate| CertificateDer::from(certificate.as_slice()));
+  let leaf = certificates.next().ok_or("The server sent no certificate")?;
+  let intermediates: Vec<_> = certificates.collect();
+  let provider = Arc::new(rustls::crypto::ring::default_provider());
+  rustls_platform_verifier::Verifier::new(provider)
+    .and_then(|verifier| verifier.verify_server_cert(&leaf, &intermediates, &name, &[], UnixTime::now()))
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
 /// Equivalent to Reqwest's danger_accept_invalid_certs(true), used only when
 /// the user explicitly enables the existing ignore-certificate-errors setting.
 #[derive(Debug)]

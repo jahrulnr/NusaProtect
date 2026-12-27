@@ -4,6 +4,7 @@ pub mod base64;
 mod certificate;
 pub mod checksum;
 mod client_tls;
+pub use client_tls::verify_server_certificates;
 pub mod crypto;
 #[cfg(feature = "desktop")]
 pub mod endpoint;

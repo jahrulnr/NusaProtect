@@ -6,6 +6,7 @@ pub(crate) type CommandHandle = usize;
 mod gateway;
 mod hip;
 mod network_configuration;
+mod peer_certificate;
 mod tunnel;
 use crate::Vpn;
 use hip::HipGenerateFn;
@@ -14,6 +15,7 @@ pub(crate) use hip::{
 };
 use log::{debug, info, trace, warn};
 pub(crate) use network_configuration::{VpnOptionRaw, configure_network};
+pub(crate) use peer_certificate::{CertificateRaw, CertificateVerifier, verify_peer_certificate};
 use std::ffi::{c_char, c_int, c_long, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -56,6 +58,7 @@ pub(crate) struct ConnectOptions {
   pub sslkey: *const c_char,
   pub key_password: *const c_char,
   pub servercert: *const c_char,
+  pub verify_certificate: unsafe extern "C" fn(*mut c_void, *const c_char, *const CertificateRaw, c_int) -> c_int,
 
   pub hip_script: HipScriptRaw,
   pub generate_hip: Option<HipGenerateFn>,

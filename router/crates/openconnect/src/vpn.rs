@@ -163,6 +163,7 @@ pub struct Vpn {
   sslkey: Option<CString>,
   key_password: Option<CString>,
   servercert: Option<CString>,
+  pub(crate) certificate_verifier: Option<Arc<ffi::CertificateVerifier>>,
 
   pub(crate) hip_source: Arc<HipSource>,
 
@@ -337,6 +338,7 @@ impl Vpn {
       sslkey: Self::option_to_ptr(&self.sslkey),
       key_password: Self::option_to_ptr(&self.key_password),
       servercert: Self::option_to_ptr(&self.servercert),
+      verify_certificate: ffi::verify_peer_certificate,
 
       hip_script: match self.hip_source.as_ref() {
         HipSource::Script(script) => ffi::HipScriptRaw::from_script(script),
@@ -397,6 +399,7 @@ pub struct VpnBuilder {
   cookie: String,
   script: Option<String>,
   network_configuration_handler: Option<Arc<NetworkConfigurationHandler>>,
+  certificate_verifier: Option<Arc<ffi::CertificateVerifier>>,
   script_is_path: bool,
   interface: Option<String>,
   script_tun: bool,
@@ -435,6 +438,7 @@ impl VpnBuilder {
       cookie: cookie.to_string(),
       script: None,
       network_configuration_handler: None,
+      certificate_verifier: None,
       script_is_path: false,
       interface: None,
       script_tun: false,
@@ -486,6 +490,16 @@ impl VpnBuilder {
     handler: impl Fn(&NetworkConfiguration) -> io::Result<()> + Send + Sync + 'static,
   ) -> Self {
     self.network_configuration_handler = Some(Arc::new(handler));
+    self
+  }
+
+  /// Asked when OpenConnect itself cannot verify the gateway's certificate.
+  /// Without it such a gateway is refused.
+  pub fn certificate_verifier(
+    mut self,
+    verify: impl Fn(&[Vec<u8>]) -> Result<(), String> + Send + Sync + 'static,
+  ) -> Self {
+    self.certificate_verifier = Some(Arc::new(verify));
     self
   }
 
@@ -699,6 +713,7 @@ impl VpnBuilder {
       sslkey: self.sslkey.as_deref().map(Self::to_cstring),
       key_password: self.key_password.as_deref().map(Self::to_cstring),
       servercert: None,
+      certificate_verifier: self.certificate_verifier,
 
       hip_source: self.hip_source,
 
@@ -833,6 +848,7 @@ mod tests {
       sslkey: None,
       key_password: None,
       servercert: None,
+      certificate_verifier: None,
       hip_source: Arc::new(HipSource::Disabled),
       reconnect_timeout: 300,
       mtu: 0,

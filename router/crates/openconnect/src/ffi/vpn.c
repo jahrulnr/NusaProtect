@@ -55,11 +55,17 @@ static int validate_peer_cert(void *private_data,
 			      const char *reason)
 {
 	struct vpn_context *context = private_data;
+	struct oc_cert *chain = NULL;
+	int count, result;
 	if (context->options->servercert)
 		return openconnect_check_peer_cert_hash(context->vpninfo,
 			context->options->servercert);
-	VPN_INFO("Accepting the server certificate though %s", reason);
-	return 0;
+	count = openconnect_get_peer_cert_chain(context->vpninfo, &chain);
+	result = context->options->verify_certificate(context->options->user_data,
+		reason, chain, count);
+	if (count > 0)
+		openconnect_free_peer_cert_chain(context->vpninfo, chain);
+	return result;
 }
 
 /* Print progress messages */

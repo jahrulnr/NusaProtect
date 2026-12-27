@@ -63,6 +63,8 @@ typedef struct vpn_options {
 	const char *sslkey;
 	const char *key_password;
 	const char *servercert;
+	int (*verify_certificate)(void *user_data, const char *reason,
+				  const struct oc_cert *chain, int count);
 
 	vpn_hip_script hip_script;
 	openconnect_gp_hip_generate_fn generate_hip;

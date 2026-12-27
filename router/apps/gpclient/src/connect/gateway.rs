@@ -458,7 +458,15 @@ impl ConnectHandler<'_> {
     let vpn_builder = self
       .vpn_builder(gateway, cookie)
       .map_err(GatewayConnectError::before_establishment)?;
+    let server = gateway.to_owned();
+    let ignore_tls_errors = self.shared_args.ignore_tls_errors;
     let vpn_builder = vpn_builder
+      .certificate_verifier(move |chain| {
+        if ignore_tls_errors {
+          return Ok(());
+        }
+        gpapi::utils::verify_server_certificates(&server, chain)
+      })
       .interface(self.args.interface.clone())
       .certificate(certificate)
       .sslkey(sslkey)
