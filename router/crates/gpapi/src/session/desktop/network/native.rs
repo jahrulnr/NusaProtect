@@ -186,6 +186,7 @@ mod tests {
     assert_eq!(windows_native_helper(directory).unwrap(), helper);
   }
 
+  #[cfg(unix)]
   #[tokio::test]
   async fn actual_helper_output_is_validated_before_admission() {
     let addresses = run_resolver(
