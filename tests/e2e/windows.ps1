@@ -125,7 +125,10 @@ try {
   Ok 'the service cleans up after a killed command line'
 
   # The app, with the keyboard only.
-  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$DebugPort --remote-allow-origins=*"
+  # A policy, because newer versions ignore the environment variable.
+  $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+  New-Item $policy -Force | Out-Null
+  Set-ItemProperty $policy 'npgui.exe' "--remote-debugging-port=$DebugPort --remote-allow-origins=*"
   $gui = Start-Process (Join-Path $program 'npgui.exe') -PassThru
   App 'wait', 'Not connected'
   App 'shot', (Join-Path $Screenshots 'app-1-start.png')
@@ -163,6 +166,7 @@ try {
   App 'wait', 'Not connected'
   Assert-Clean 'disconnecting'
   Ok 'disconnecting restores routes and DNS'
+  Remove-ItemProperty $policy 'npgui.exe'
   $gui.Kill()
   $gui.WaitForExit()
 
