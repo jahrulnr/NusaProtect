@@ -67,7 +67,7 @@ collect() { # file, folder of the file it was copied from
     [ "$name" = "$(basename "$1")" ] && continue
     if [ ! -f "$libraries/$name" ]; then
       case "$reference" in
-        @rpath/libopenconnect*) source=$("$root/router/scripts/macos-openconnect-library.sh" "$backend/gpservice") ;;
+        @rpath/libopenconnect*) source=$(sh "$root/router/scripts/macos-openconnect-library.sh" "$backend/gpservice") ;;
         @rpath/* | @loader_path/*) source="$2/$name" ;;
         *) source=$reference ;;
       esac
