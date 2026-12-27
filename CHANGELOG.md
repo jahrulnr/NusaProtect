@@ -11,6 +11,47 @@ version and is not this package version.
 
 ## [Unreleased]
 
+### Added
+
+- Windows (x64 and arm64) and macOS 15 or later (Apple silicon and Intel),
+  each with an installer, a service that manages the tunnel, and the same
+  split tunnel as on Linux. Linux packages now exist for arm64 too.
+- Password sign-in at gateways, and multi-factor codes.
+- A text size setting, and a search in Settings.
+- The service log and the app explain errors in plain words, with the
+  technical details one click away.
+
+### Changed
+
+- New interface: one resizable window instead of two, native window frame,
+  a drawing of which traffic uses the VPN, and a Cancel button in every step.
+  It works from the keyboard and with screen readers. Settings are saved as
+  you change them. Existing settings are kept.
+- The app is smaller (11 MB instead of 24 MB) and opens about three times
+  as fast.
+- `router/` is synced with GlobalProtect-openconnect 3.8.0. Sign-in now uses
+  rustls instead of OpenSSL: portals that only offer TLS 1.0 or 1.1 are
+  refused, and `--fix-openssl` no longer does anything. The SSL/TLS page in
+  Settings is gone with it.
+
+### Fixed
+
+- The tunnel accepted any gateway certificate. It now applies the same check
+  as sign-in. A company certificate authority must be installed for the whole
+  system, not only for one user.
+- After a crash of the VPN process, no name could be looked up until a restart.
+- A lookup whose answer needs TCP went in circles and failed.
+- When the app and the service had different versions, the service could
+  download and start the closed-source app of the upstream project. The
+  service also no longer installs an app file that a client hands it.
+- Cancel did nothing while the service was connecting.
+- Changed settings were ignored when a saved session was reused.
+- The connection time started again when the app was reopened.
+- The labels that the portal gives for the user name and password were not
+  shown, and portals that issue no cookie failed with a password.
+- "External browser" silently fell back in the `.deb`, because the package
+  lacked the helper.
+
 ## [0.1.3] - 2026-11-05
 
 ### Changed

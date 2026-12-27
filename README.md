@@ -4,7 +4,7 @@
 
 # NusaProtect
 
-An open-source GlobalProtect VPN client for Linux, with its own CLI and background service.
+An open-source GlobalProtect VPN client for Linux, Windows and macOS, with its own CLI and background service.
 
 </div>
 
@@ -26,17 +26,14 @@ The upstream `gpgui` binary is proprietary-- you can't study, modify, or share i
 
 ## Features
 
-- **Password authentication** — standard username/password login
-- **SSO/SAML authentication** — embedded WebView or external browser
-- **Client certificate authentication** — PKCS#8 (`.pem`) and PKCS#12 (`.p12`/`.pfx`)
-- **Cookie reuse** — stay logged in across SAML sessions
-- **OS spoofing** — present as Linux, Windows, or macOS to the portal
-- **HIP report submission** — with optional custom script path
-- **Tunnel options** — disable IPv6, disable DTLS, custom MTU, VPNC script, reconnect timeout
-- **Split routing** — works when **VPNC Script** in Settings is the bundled `/usr/libexec/npclient/vpnc-script` (or left empty so the GUI picks it). With the bundled script, no default route is installed. Traffic to the **VPN prefixes** in Settings (`10.0.0.0/8` by default) goes through the tunnel. System DNS is asked first; a name that fails or resolves only to non-public addresses is resolved again through the tunnel DNS, and the addresses it returns are routed through the tunnel. Tunnel-routed names are re-resolved after the **DNS Route TTL** (300 s by default) so a name that becomes publicly resolvable drops its tunnel route again; **Clear DNS** in the menu forces this on demand. `allowroute` listens on `127.0.0.1:15353` so it does not clash with avahi on port 5353.
-- **Theme support** — light, dark, and system-follow modes
-- **Settings window** — persistent per-user settings stored locally
-- **Wayland and X11** — native Wayland support, X11 fallback
+- **Only work traffic uses the VPN.** No default route is installed. The **address ranges** in Settings (`10.0.0.0/8` by default) go through the tunnel. Public DNS is asked first; a name that it cannot answer, or answers only with a private address, is looked up through the VPN, and the addresses it returns get their own route. Such names are checked again after a while (300 seconds by default), so a name that became public leaves the VPN. **Reset name lookups** in the menu does that at once. See [How the split tunnel works](#how-the-split-tunnel-works).
+- **Sign-in:** password, multi-factor code, SSO/SAML in a window of its own or in your browser, and client certificates (`.pem`, `.p12`, `.pfx`)
+- **Stay signed in** while your company still accepts the session
+- **Gateways:** pick one, or let the portal recommend one, and switch while connected
+- **Device report (HIP):** generated from this computer. Linux can use a script of your own.
+- **Tunnel options:** IPv6, TLS instead of IPsec, packet size, how long to reconnect
+- **The interface** follows light and dark mode, has its own text size, works with the keyboard alone and with screen readers
+- **Tray icon**, start in the tray, connect at start, reconnect after sleep (Linux)
 
 ## Roadmap
 
@@ -47,6 +44,32 @@ The upstream `gpgui` binary is proprietary-- you can't study, modify, or share i
 
 ## Installation
 
+| System | Processors | Package |
+|---|---|---|
+| Debian, Ubuntu 22.04 or later | amd64, arm64 | apt repository or `.deb` |
+| Windows 10 1809 or later | x64 | `NusaProtect_<version>_windows-x64-setup.exe` |
+| Windows 11 | arm64 | `NusaProtect_<version>_windows-arm64-setup.exe` |
+| macOS 15 or later | Apple silicon | `NusaProtect_<version>_macos-arm64.pkg` |
+| macOS 15 or later | Intel | `NusaProtect_<version>_macos-x86_64.pkg` |
+
+### Windows
+
+Download the installer for your processor from the [releases](https://github.com/jahrulnr/NusaProtect/releases) and run it. It asks for administrator rights once, to install the service that manages the tunnel. After that everyone on the computer can connect without them.
+
+The installer is not signed yet. Windows therefore shows a "Windows protected your PC" warning, which means that Microsoft cannot tell who made the file. Compare it with `SHA256SUMS` in the same release before you choose **More info** and **Run anyway**. Smart App Control in Windows 11 does not offer that choice and blocks the installer.
+
+The sign-in window needs the WebView2 Runtime, which Windows 11 and updated versions of Windows 10 include. `npclient` is in `C:\Program Files\NusaProtect\cli` and needs an administrator's terminal. Remove NusaProtect in Settings > Apps.
+
+### macOS
+
+Download the package for your processor from the [releases](https://github.com/jahrulnr/NusaProtect/releases). It is not notarized by Apple yet, so macOS refuses to open it at first, because Apple has not checked it for malware. Compare it with `SHA256SUMS` in the same release. If you trust it, open System Settings > Privacy & Security and choose **Open Anyway**.
+
+The package installs the app, a service that starts with the Mac, and `npclient`. To remove all of it:
+
+```bash
+sudo "/Library/Application Support/NusaProtect/uninstall.sh"
+```
+
 ### Debian and Ubuntu
 
 Run the install script as a regular user (it uses `sudo` internally where root is required):
@@ -55,7 +78,7 @@ Run the install script as a regular user (it uses `sudo` internally where root i
 curl -fsSL https://raw.githubusercontent.com/jahrulnr/NusaProtect/master/install.sh | bash
 ```
 
-The script adds the signed NusaProtect apt repository at `https://jahrulnr.github.io/NusaProtect` and installs the `nusaprotect` package, which contains the GUI and the VPN backend. It picks the suite from the system glibc. glibc 2.39 or newer (Ubuntu 24.04 and current Debian) uses `stable`, built on the newest GitHub Ubuntu runner. Older glibc, including Ubuntu 22.04, uses `jammy`, built on Ubuntu 22.04. If that suite is not published yet, it installs the matching file from the newest `v*` release on [github.com/jahrulnr/NusaProtect](https://github.com/jahrulnr/NusaProtect): `nusaprotect_<version>_amd64.deb` or `nusaprotect_<version>_ubuntu22_amd64.deb`. In that case it does not add the apt source, so run the same command again after the repository is published.
+The script adds the signed NusaProtect apt repository at `https://jahrulnr.github.io/NusaProtect` and installs the `nusaprotect` package, which contains the GUI and the VPN backend. It picks the suite from the system glibc. glibc 2.39 or newer (Ubuntu 24.04 and current Debian) uses `stable`, built on Ubuntu 24.04. Older glibc, including Ubuntu 22.04, uses `jammy`, built on Ubuntu 22.04. If that suite is not published yet, it installs the matching file from the newest `v*` release on [github.com/jahrulnr/NusaProtect](https://github.com/jahrulnr/NusaProtect): `nusaprotect_<version>_<arch>.deb` or `nusaprotect_<version>_ubuntu22_<arch>.deb`. In that case it does not add the apt source, so run the same command again after the repository is published.
 
 Once the apt source is configured, later versions install with `sudo apt update && sudo apt upgrade`. To pin the GitHub release used by the fallback, set `NUSAPROTECT_RELEASE=v<version>` before `bash`:
 
@@ -63,7 +86,7 @@ Once the apt source is configured, later versions install with `sudo apt update 
 curl -fsSL https://raw.githubusercontent.com/jahrulnr/NusaProtect/master/install.sh | NUSAPROTECT_RELEASE=v<version> bash
 ```
 
-Prebuilt packages are amd64 only.
+Packages exist for amd64 and arm64.
 
 > **Note:** NusaProtect installs `/usr/bin/npclient`, `npservice`, `npauth`, and `npgui`, so it can sit beside upstream `globalprotect-openconnect` without file conflicts.
 
@@ -89,15 +112,27 @@ npclient disconnect                # disconnect the active session
 npclient diagnostics               # collect diagnostics for a bug report
 ```
 
-### Legacy TLS Configurations
+### Old servers
 
-Some GlobalProtect installations use older TLS configurations (e.g. deprecated ciphers or older protocol versions) that are rejected by the system OpenSSL by default. If the GUI fails to connect with a TLS handshake error, use the `--fix-openssl` flag:
+NusaProtect needs TLS 1.2 or later with current ciphers to sign in. Portals that only offer older versions are refused; `--fix-openssl`, which earlier versions had for them, no longer does anything.
 
-```bash
-npclient --fix-openssl launch-gui
-```
+The certificate of the portal and of the gateway must be trusted by the computer. If your company uses its own certificate authority, install it for the whole system and not only for your user, because the service checks it too.
+
+### How the split tunnel works
+
+The same engine ([`router/crates/allowroute`](router/crates/allowroute)) decides on every system. What carries it out differs:
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Runs in | `allowroute`, started by the bundled script | the NusaProtect service | the NusaProtect service |
+| Lookups reach it through | nftables, `127.0.0.1:15353` | a name resolution policy (NRPT), `127.78.80.53` | the system resolver settings, `127.0.0.1` |
+| Tunnel | TUN | [Wintun](https://www.wintun.net) | utun |
+
+Everything is removed on disconnect. If a process is killed, the next start of the service or `npclient` cleans up. On Linux, a **Network script** of your own in Settings replaces all of this.
 
 ## Build from source
+
+### Linux
 
 `make install` builds the backend in `router/` and the GUI in `src-tauri/`, then installs both into `/usr` with `sudo`. Install the build dependencies first. On Debian and Ubuntu:
 
@@ -122,22 +157,31 @@ You also need Rust (`router/rust-toolchain.toml` pins 1.91), pnpm (the version i
 
 `make install` copies files without a package manager. Upstream "GP Connect" (`gpgui.desktop`) can remain in the menu if that package is installed; NusaProtect uses `nusaprotect.desktop`.
 
+### Windows and macOS
+
+The [CI workflow](.github/workflows/ci.yml) is the reference for both: its `windows` and `macos` jobs list every tool and command. In short, on Windows build OpenConnect with `router/scripts/build-openconnect-windows.ps1` (MSYS2), then the backend and the app, then run `packaging/windows/build-installer.ps1`. On macOS install the Homebrew packages, run `make all`, then `packaging/macos/build-pkg.sh`.
+
+### Tests
+
+`cargo test` in `router/` and `src-tauri/` runs the unit tests. The scripts in [`tests/e2e`](tests/e2e) install NusaProtect and connect it to a fake gateway, so no real VPN is involved. `linux.sh` stays inside network namespaces. `windows.ps1` and `macos.sh` change the computer they run on, so use them only on a disposable one.
+
 ## Releases
 
 - `VERSION` is the package version. The `version` in `src-tauri/Cargo.toml` tracks the upstream GlobalProtect client version and is not the package version.
 - Each version needs a `## [<version>]` section in [CHANGELOG.md](CHANGELOG.md). `make check-version` checks it.
-- A push to `main` builds the backend and GUI twice: once on `ubuntu-latest` and once on `ubuntu-22.04`. If tag `v<VERSION>` does not exist yet, CI publishes both `.deb` files, the apt suites `stable` and `jammy`, and a GitHub release. To publish again, bump `VERSION` and add its changelog section.
+- A push to `master` builds, installs and tests every package. If tag `v<VERSION>` does not exist yet, CI then publishes a GitHub release with the packages and `SHA256SUMS`, and the apt suites `stable` and `jammy`. To publish again, bump `VERSION` and add its changelog section.
 
 ## Requirements
 
-- Linux (X11 or Wayland)
+- Linux (X11 or Wayland), Windows or macOS, as in the table under [Installation](#installation)
 - Debian or Ubuntu for the [one-line installer](#debian-and-ubuntu). Other distributions use `make install`, which needs the [build dependencies](#build-from-source).
 - Internet access during the build for Cargo and pnpm dependencies. The router workspace also patches `tao` from GitHub.
 
 ## Credits
 
 - NusaProtect is forked from [GP OpenUI](https://github.com/MagiShira/globalprotect-openconnect-openui) by Elane Faisal-Sage.
-- [`router/`](router/) is based on [GlobalProtect-openconnect](https://github.com/yuezk/GlobalProtect-openconnect) by yuezk, which is built on OpenConnect.
+- [`router/`](router/) is based on [GlobalProtect-openconnect](https://github.com/yuezk/GlobalProtect-openconnect) by yuezk, which is built on [OpenConnect](https://www.infradead.org/openconnect/).
+- The Windows package includes [Wintun](https://www.wintun.net) by WireGuard LLC, unchanged and under its own licence for prebuilt binaries.
 
 ## License
 
