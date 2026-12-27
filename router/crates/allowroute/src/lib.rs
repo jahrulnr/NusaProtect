@@ -6,6 +6,8 @@
 
 use std::net::IpAddr;
 
+pub mod engine;
+
 /// Outcome of comparing a system-DNS answer with a tunnel-DNS answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
