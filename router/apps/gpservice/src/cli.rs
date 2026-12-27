@@ -88,6 +88,9 @@ impl Cli {
       bail!("Another instance of the service is already running");
     }
 
+    #[cfg(target_os = "linux")]
+    tokio::task::spawn_blocking(common::binary_paths::recover_split_dns).await?;
+
     // Channel for receiving VPN state from the lifecycle actor
     let (vpn_state_tx, vpn_state_rx) = watch::channel(VpnState::Disconnected);
     let gui_restart_requested = Arc::new(AtomicBool::new(false));

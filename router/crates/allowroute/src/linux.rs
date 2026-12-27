@@ -101,6 +101,7 @@ pub fn main() {
       let state_dir = state_dir_from(args);
       let _ = cleanup(&state_dir);
     }
+    "recover" => recover(&state_dir_from(args)),
     "clear" => {
       let state_dir = state_dir_from(args);
       if let Err(err) = clear(&state_dir) {
@@ -113,6 +114,7 @@ pub fn main() {
         "usage: allowroute run --tun DEV --tunnel-dns IP[,IP] [--prefix CIDR] [--route-ttl SECS] [--state-dir DIR]"
       );
       eprintln!("       allowroute down [--state-dir DIR]");
+      eprintln!("       allowroute recover [--state-dir DIR]");
       eprintln!("       allowroute clear [--state-dir DIR]");
       std::process::exit(2);
     }
@@ -570,6 +572,24 @@ fn cleanup(state_dir: &Path) -> io::Result<()> {
   }
   let _ = fs::remove_file(path);
   Ok(())
+}
+
+/// Remove what a killed process left behind. Its rules still send every lookup
+/// to a port where nobody listens, so no name would resolve until a restart.
+fn recover(state_dir: &Path) {
+  let Ok(pid) = fs::read_to_string(state_dir.join(PID_FILE)) else {
+    return;
+  };
+  // A killed process that nobody has collected yet has no program any more.
+  let running = fs::read_link(format!("/proc/{}/exe", pid.trim())).is_ok_and(|program| {
+    program
+      .file_name()
+      .is_some_and(|name| name.to_string_lossy().starts_with("allowroute"))
+  });
+  // SAFETY: geteuid has no preconditions.
+  if !running && unsafe { libc::geteuid() } == 0 {
+    let _ = cleanup(state_dir);
+  }
 }
 
 fn install_signals() {

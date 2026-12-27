@@ -135,6 +135,8 @@ impl<'a> ConnectHandler<'a> {
   }
 
   pub(crate) async fn handle(&self) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    common::binary_paths::recover_split_dns();
     let cancellation = self.cancellation.clone();
     let signal = tokio::spawn(async move {
       gpapi::utils::shutdown_signal().await;

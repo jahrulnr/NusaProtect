@@ -45,6 +45,17 @@ pub fn allowroute() -> PathBuf {
   resolve(&["NP_ALLOWROUTE", "GP_ALLOWROUTE"], "allowroute", GP_ALLOWROUTE_BINARY)
 }
 
+/// Clean up after a VPN process that was killed. Without it, name lookups stay
+/// broken and the next connection cannot even find its portal.
+#[cfg(target_os = "linux")]
+pub fn recover_split_dns() {
+  if Path::new("/run/npclient/allowroute").is_dir() {
+    let _ = std::process::Command::new(allowroute())
+      .args(["recover", "--state-dir", "/run/npclient/allowroute"])
+      .status();
+  }
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 pub fn gp_hip_script_installer() -> PathBuf {
   resolve(
