@@ -36,6 +36,27 @@ fn login_response() -> String {
   )
 }
 
+async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+  let mut request = Vec::new();
+  loop {
+    let mut buf = [0; 4096];
+    let count = stream.read(&mut buf).await.unwrap();
+    assert_ne!(count, 0, "Request ended before its body");
+    request.extend_from_slice(&buf[..count]);
+    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+      let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+      let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map(|value| value.trim().parse::<usize>().unwrap())
+        .unwrap_or(0);
+      if request.len() >= end + 4 + length {
+        return String::from_utf8(request).unwrap();
+      }
+    }
+  }
+}
+
 async fn gateway(responses: Vec<(&'static str, String)>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
   let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
   let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -44,25 +65,7 @@ async fn gateway(responses: Vec<(&'static str, String)>) -> (String, tokio::task
       let mut requests = Vec::new();
       for (status, body) in responses {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        loop {
-          let mut buf = [0; 4096];
-          let count = stream.read(&mut buf).await.unwrap();
-          assert_ne!(count, 0, "Request ended before its body");
-          request.extend_from_slice(&buf[..count]);
-          if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-            let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-            let length = headers
-              .lines()
-              .find_map(|line| line.strip_prefix("content-length:"))
-              .map(|value| value.trim().parse::<usize>().unwrap())
-              .unwrap_or(0);
-            if request.len() >= end + 4 + length {
-              break;
-            }
-          }
-        }
-        requests.push(String::from_utf8(request).unwrap());
+        requests.push(read_request(&mut stream).await);
         stream
           .write_all(
             format!(
@@ -98,8 +101,6 @@ async fn cached_tunnel_authentication_does_not_require_portal_discovery() {
   let lock = directory.path().join("client.pid");
   let verbose = gpapi::clap::InfoLevelVerbosity::new(0, 0);
   let shared = SharedArgs {
-    #[cfg(not(target_os = "macos"))]
-    fix_openssl: false,
     ignore_tls_errors: true,
     lock_file: &lock,
     verbose: &verbose,
@@ -129,6 +130,197 @@ async fn cached_tunnel_authentication_does_not_require_portal_discovery() {
 }
 
 #[tokio::test]
+async fn explicit_user_skips_another_users_cached_gateway_and_portal_credentials() {
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let origin = format!("http://{}", listener.local_addr().unwrap());
+  let directory = tempfile::tempdir().unwrap();
+  let cache = directory.path().join("cookie.json");
+  let args = TestArgs::parse_from([
+    "test",
+    &origin,
+    "--user",
+    "bob",
+    "--cookie-cache",
+    cache.to_str().unwrap(),
+  ])
+  .connect;
+  let lock = directory.path().join("client.pid");
+  let verbose = gpapi::clap::InfoLevelVerbosity::new(0, 0);
+  let shared = SharedArgs {
+    ignore_tls_errors: true,
+    lock_file: &lock,
+    verbose: &verbose,
+    log_format: LogFormat::Text,
+  };
+  let handler = ConnectHandler::new(&args, &shared);
+  cookie_store::save(
+    &cache,
+    &StoredCookie::new(
+      args.server.clone(),
+      "alice".into(),
+      handler.os_profile.borrow().host_identity().host_id().into(),
+      origin,
+      AuthCookieCredential::new("alice", "portal-cookie", ""),
+    ),
+  )
+  .unwrap();
+
+  assert!(handler.cached_portal_credential(&args.server).is_none());
+  tokio::select! {
+    result = handler.try_cached_cookie(&args.server) => assert!(result.is_none()),
+    _ = listener.accept() => panic!("a mismatched cache entry must be skipped before contacting the gateway"),
+  }
+}
+
+#[tokio::test]
+async fn unreachable_gateway_keeps_cached_cookie() {
+  // Nothing listens here: the cached gateway login gets no answer at all.
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let gateway = format!("http://{}", listener.local_addr().unwrap());
+  drop(listener);
+  let directory = tempfile::tempdir().unwrap();
+  let cache = directory.path().join("cookie.json");
+  let args = TestArgs::parse_from([
+    "test",
+    "http://unavailable-portal.invalid",
+    "--cookie-only",
+    "--cookie-cache",
+    cache.to_str().unwrap(),
+  ])
+  .connect;
+  let lock = directory.path().join("client.pid");
+  let verbose = gpapi::clap::InfoLevelVerbosity::new(0, 0);
+  let shared = SharedArgs {
+    ignore_tls_errors: true,
+    lock_file: &lock,
+    verbose: &verbose,
+    log_format: LogFormat::Text,
+  };
+  let handler = ConnectHandler::new(&args, &shared);
+  cookie_store::save(
+    &cache,
+    &StoredCookie::new(
+      args.server.clone(),
+      "alice".into(),
+      handler.os_profile.borrow().host_identity().host_id().into(),
+      gateway,
+      AuthCookieCredential::new("alice", "portal-cookie", ""),
+    ),
+  )
+  .unwrap();
+  assert!(handler.handle_impl().await.is_err());
+  assert!(
+    cache.exists(),
+    "a login that got no answer must not delete the cookie cache"
+  );
+}
+
+#[tokio::test]
+async fn gateway_closing_without_response_keeps_cached_cookie() {
+  closed_connection_keeps_cached_cookie(false, false).await;
+}
+
+#[tokio::test]
+async fn portal_closing_without_response_keeps_cached_cookie() {
+  closed_connection_keeps_cached_cookie(true, false).await;
+}
+
+#[tokio::test]
+async fn partial_responses_keep_cached_cookie() {
+  closed_connection_keeps_cached_cookie(false, true).await;
+  closed_connection_keeps_cached_cookie(true, true).await;
+}
+
+async fn closed_connection_keeps_cached_cookie(portal_discovery: bool, partial_body: bool) {
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let origin = format!("http://{}", listener.local_addr().unwrap());
+  let worker = tokio::spawn(async move {
+    tokio::time::timeout(Duration::from_secs(5), async move {
+      if portal_discovery {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert!(read_request(&mut stream).await.contains("/global-protect/prelogin.esp"));
+        let body = "<prelogin-response><status>Success</status></prelogin-response>";
+        stream
+          .write_all(
+            format!(
+              "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+              body.len()
+            )
+            .as_bytes(),
+          )
+          .await
+          .unwrap();
+      }
+      let (mut stream, _) = listener.accept().await.unwrap();
+      let request = read_request(&mut stream).await;
+      if partial_body {
+        stream
+          .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n<response>")
+          .await
+          .unwrap();
+      }
+      request
+    })
+    .await
+    .expect("Connection-closing fixture timed out")
+  });
+  let directory = tempfile::tempdir().unwrap();
+  let cache = directory.path().join("cookie.json");
+  let args = TestArgs::parse_from([
+    "test",
+    &origin,
+    "--cookie-only",
+    "--cookie-cache",
+    cache.to_str().unwrap(),
+  ])
+  .connect;
+  let lock = directory.path().join("client.pid");
+  let verbose = gpapi::clap::InfoLevelVerbosity::new(0, 0);
+  let shared = SharedArgs {
+    ignore_tls_errors: true,
+    lock_file: &lock,
+    verbose: &verbose,
+    log_format: LogFormat::Text,
+  };
+  let handler = ConnectHandler::new(&args, &shared);
+  cookie_store::save(
+    &cache,
+    &StoredCookie::new(
+      args.server.clone(),
+      "alice".into(),
+      handler.os_profile.borrow().host_identity().host_id().into(),
+      origin.clone(),
+      AuthCookieCredential::new("alice", "portal-cookie", ""),
+    ),
+  )
+  .unwrap();
+  let result = if portal_discovery {
+    handler.connect_portal_with_prelogin(&origin).await
+  } else {
+    handler.handle_impl().await
+  };
+  let error = result.unwrap_err();
+  let Some(gpapi::error::PortalError::NetworkError(network)) = error.downcast_ref() else {
+    panic!("Expected a network error, got {error:?}");
+  };
+  if partial_body {
+    assert!(network.is_body() || network.is_decode());
+  } else {
+    assert!(network.is_request());
+  }
+  assert!(!network.is_connect());
+  assert!(!network.is_timeout());
+  assert!(cache.exists(), "an unanswered request must not delete the cookie cache");
+  let request = worker.await.unwrap();
+  assert!(request.contains("portal-cookie"));
+  if portal_discovery {
+    assert!(request.starts_with("POST /global-protect/getconfig.esp "));
+  } else {
+    assert!(request.starts_with("POST /ssl-vpn/login.esp "));
+  }
+}
+
+#[tokio::test]
 async fn internal_tunnel_keeps_gateway_authentication_after_portal_cookie_rejection() {
   let (origin, worker) = gateway(vec![
     (
@@ -144,8 +336,6 @@ async fn internal_tunnel_keeps_gateway_authentication_after_portal_cookie_reject
   let lock = directory.path().join("client.pid");
   let verbose = gpapi::clap::InfoLevelVerbosity::new(0, 0);
   let shared = SharedArgs {
-    #[cfg(not(target_os = "macos"))]
-    fix_openssl: false,
     ignore_tls_errors: true,
     lock_file: &lock,
     verbose: &verbose,
@@ -192,8 +382,6 @@ async fn rendering_recovery_fetches_new_prelogin_metadata_and_preserves_gateway_
   let lock = directory.path().join("client.pid");
   let verbose = gpapi::clap::InfoLevelVerbosity::new(0, 0);
   let shared = SharedArgs {
-    #[cfg(not(target_os = "macos"))]
-    fix_openssl: false,
     ignore_tls_errors: true,
     lock_file: &lock,
     verbose: &verbose,
@@ -227,8 +415,6 @@ async fn cancellation_during_recovery_prelogin_stops_request() {
   let lock = directory.path().join("client.pid");
   let verbose = gpapi::clap::InfoLevelVerbosity::new(0, 0);
   let shared = SharedArgs {
-    #[cfg(not(target_os = "macos"))]
-    fix_openssl: false,
     ignore_tls_errors: true,
     lock_file: &lock,
     verbose: &verbose,
@@ -295,8 +481,6 @@ async fn auth_crash_uses_fresh_saml_and_clean_once_with_shared_budget() {
   let lock = directory.path().join("client.pid");
   let verbose = gpapi::clap::InfoLevelVerbosity::new(0, 0);
   let shared = SharedArgs {
-    #[cfg(not(target_os = "macos"))]
-    fix_openssl: false,
     ignore_tls_errors: true,
     lock_file: &lock,
     verbose: &verbose,
@@ -355,8 +539,6 @@ async fn exhausted_auth_recovery_is_terminal_before_portal_gateway_fallback() {
   let lock = directory.path().join("client.pid");
   let verbose = gpapi::clap::InfoLevelVerbosity::new(0, 0);
   let shared = SharedArgs {
-    #[cfg(not(target_os = "macos"))]
-    fix_openssl: false,
     ignore_tls_errors: true,
     lock_file: &lock,
     verbose: &verbose,
@@ -503,8 +685,6 @@ printf '%s\n' '{"success":{"username":"alice","preloginCookie":"new-cookie"}}'
     let lock = directory.join("client.pid");
     let verbose = gpapi::clap::InfoLevelVerbosity::new(0, 0);
     let shared = SharedArgs {
-      #[cfg(not(target_os = "macos"))]
-      fix_openssl: false,
       ignore_tls_errors: true,
       lock_file: &lock,
       verbose: &verbose,
@@ -522,6 +702,65 @@ printf '%s\n' '{"success":{"username":"alice","preloginCookie":"new-cookie"}}'
       worker.await.unwrap().len(),
       2,
       "recovery must fetch fresh prelogin data"
+    );
+  }
+}
+
+#[tokio::test]
+async fn unsupported_and_malformed_identities_fail_before_password_prompt_or_network_connection() {
+  use gpapi::utils::request::RequestIdentityError;
+  let directory = tempfile::tempdir().unwrap();
+  let malformed = directory.path().join("invalid.p12");
+  std::fs::write(&malformed, b"not a certificate archive").unwrap();
+  let fixtures =
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/gpapi/tests/files/client-identity");
+
+  for (certificate, key, expected) in [
+    (
+      fixtures.join("rsa-pss-cert.pem"),
+      Some(fixtures.join("rsa-pss.pem")),
+      "algorithm",
+    ),
+    (fixtures.join("legacy-RC2-128.p12"), None, "encryption"),
+    (malformed, None, "malformed"),
+  ] {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("https://{}", listener.local_addr().unwrap());
+    let mut argv = vec![
+      "test".to_owned(),
+      server,
+      "--as-gateway".to_owned(),
+      "--certificate".to_owned(),
+      certificate.to_string_lossy().into_owned(),
+    ];
+    if let Some(key) = key {
+      argv.extend(["--sslkey".to_owned(), key.to_string_lossy().into_owned()]);
+    }
+    let args = TestArgs::parse_from(argv).connect;
+    let lock = directory.path().join("client.pid");
+    let verbose = gpapi::clap::InfoLevelVerbosity::new(0, 0);
+    let shared = SharedArgs {
+      ignore_tls_errors: false,
+      lock_file: &lock,
+      verbose: &verbose,
+      log_format: LogFormat::Text,
+    };
+    let handler = ConnectHandler::new(&args, &shared);
+    let error = tokio::time::timeout(Duration::from_secs(2), handler.handle_attempt())
+      .await
+      .expect("identity failure must not wait for a password or server")
+      .unwrap_err();
+    match (expected, error.downcast_ref::<RequestIdentityError>()) {
+      ("algorithm", Some(RequestIdentityError::UnsupportedKeyAlgorithm("RSA-PSS"))) => {}
+      ("encryption", Some(RequestIdentityError::UnsupportedEncryption)) => {}
+      ("malformed", Some(RequestIdentityError::InvalidPkcs12(_) | RequestIdentityError::InvalidCertificate)) => {}
+      _ => panic!("{expected}: unexpected failure {error:#}"),
+    }
+    assert!(
+      tokio::time::timeout(Duration::from_millis(20), listener.accept())
+        .await
+        .is_err(),
+      "{expected}: local identity failure must precede network access"
     );
   }
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Parser;
-use common::constants::GP_SERVICE_LOCK_FILE;
+use common::paths::service_lock_file;
 use gpapi::clap::InfoLevelVerbosity;
 use gpapi::logger;
 #[cfg(debug_assertions)]
@@ -25,14 +25,7 @@ use crate::{
   request_dispatcher::RequestDispatcher, session_registry::SessionRegistry, vpn_task::VpnTask, ws_server::WsServer,
 };
 
-const VERSION: &str = concat!(
-  env!("CARGO_PKG_VERSION"),
-  " (",
-  env!("GPSERVICE_GIT_COMMIT"),
-  " ",
-  compile_time::date_str!(),
-  ")"
-);
+use crate::VERSION;
 
 #[cfg(target_os = "macos")]
 struct RedactingMacosLogger {
@@ -75,6 +68,10 @@ struct Cli {
   #[cfg(target_os = "macos")]
   #[clap(long, conflicts_with = "dev_standalone")]
   macos_brokered: bool,
+  /// Run as a launchd daemon: stay available and admit the console user.
+  #[cfg(target_os = "macos")]
+  #[clap(long, requires = "macos_brokered")]
+  macos_daemon: bool,
   #[command(flatten)]
   verbose: InfoLevelVerbosity,
 }
@@ -91,11 +88,18 @@ impl Cli {
       bail!("Another instance of the service is already running");
     }
 
+    #[cfg(target_os = "linux")]
+    tokio::task::spawn_blocking(common::binary_paths::recover_split_dns).await?;
+
     // Channel for receiving VPN state from the lifecycle actor
     let (vpn_state_tx, vpn_state_rx) = watch::channel(VpnState::Disconnected);
     let gui_restart_requested = Arc::new(AtomicBool::new(false));
     let registry = Arc::new(SessionRegistry::new(Uuid::new_v4()));
     let externally_brokered = self.externally_brokered();
+    #[cfg(target_os = "macos")]
+    if externally_brokered {
+      tokio::task::spawn_blocking(gpvpnc::macos::recover).await?;
+    }
     let desktop_uid = if self.desktop_credentials {
       anyhow::ensure!(
         nix::unistd::Uid::effective().is_root(),
@@ -147,7 +151,14 @@ impl Cli {
 
     #[cfg(target_os = "macos")]
     if externally_brokered {
-      let credential_server = crate::macos_broker::CredentialServer::new(Arc::clone(&registry));
+      let credential_server = crate::macos_broker::CredentialServer::new(
+        Arc::clone(&registry),
+        if self.macos_daemon {
+          crate::macos_broker::Access::ConsoleUser
+        } else {
+          crate::macos_broker::Access::RootBroker
+        },
+      );
       let credential_token = server_token.clone();
       let credential_shutdown = shutdown_tx.clone();
       tokio::spawn(async move {
@@ -157,13 +168,15 @@ impl Cli {
         }
       });
 
-      let idle_registry = Arc::clone(&registry);
-      let idle_shutdown = shutdown_tx.clone();
-      let idle_token = server_token.clone();
-      tokio::spawn(async move {
-        wait_for_brokered_idle(idle_vpn_state_rx, idle_registry, idle_token).await;
-        let _ = idle_shutdown.send(()).await;
-      });
+      if !self.macos_daemon {
+        let idle_registry = Arc::clone(&registry);
+        let idle_shutdown = shutdown_tx.clone();
+        let idle_token = server_token.clone();
+        tokio::spawn(async move {
+          wait_for_brokered_idle(idle_vpn_state_rx, idle_registry, idle_token).await;
+          let _ = idle_shutdown.send(()).await;
+        });
+      }
     }
 
     #[cfg(debug_assertions)]
@@ -271,7 +284,7 @@ impl Cli {
       return Ok(dev_service_lock_file_path(socket));
     }
 
-    Ok(PathBuf::from(GP_SERVICE_LOCK_FILE))
+    Ok(service_lock_file())
   }
 
   fn init_logger(&self) -> Arc<Redaction> {
@@ -332,7 +345,10 @@ async fn wait_for_brokered_idle(
       _ = interval.tick() => {},
     }
 
-    let idle = matches!(*vpn_state_rx.borrow(), VpnState::Disconnected | VpnState::Failed(_)) && registry.is_empty();
+    let idle = matches!(
+      *vpn_state_rx.borrow(),
+      VpnState::Disconnected | VpnState::UnexpectedDisconnect { .. } | VpnState::Failed(_)
+    ) && registry.is_empty();
     if !idle {
       idle_since = None;
       continue;

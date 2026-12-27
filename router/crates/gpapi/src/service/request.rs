@@ -7,7 +7,7 @@ use zeroize::Zeroize;
 use crate::{
   hip::HipSource,
   os_profile::{ClientOs, HostIdentity, OsProfile},
-  session::ConnectionPlan,
+  session::desktop::ConnectionPlan,
 };
 
 use super::vpn_state::ConnectInfo;
@@ -56,11 +56,25 @@ impl LaunchGuiRequest {
   }
 }
 
+/// Which destinations use the tunnel where the service configures the network
+/// itself (Windows and macOS). The Linux vpnc-script reads its own settings.
+#[derive(Debug, Deserialize, Serialize, Type, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitTunnelArgs {
+  pub prefixes: Vec<String>,
+  /// Seconds before a route that came from a DNS answer is checked again.
+  #[serde(default)]
+  #[specta(type = Option<u32>)]
+  pub dns_route_ttl: Option<u64>,
+}
+
 #[derive(Deserialize, Serialize, Type, Clone)]
 pub struct ConnectArgs {
   #[serde(default)]
   packet_delivery: crate::script_tun::PacketDelivery,
   vpnc_script: Option<String>,
+  #[serde(default)]
+  split_tunnel: Option<SplitTunnelArgs>,
   host_identity: Option<HostIdentity>,
   ignore_tls_errors: bool,
 
@@ -100,6 +114,7 @@ impl ConnectArgs {
     Self {
       packet_delivery: Default::default(),
       vpnc_script: None,
+      split_tunnel: None,
       host_identity: None,
       ignore_tls_errors: false,
       user_agent: None,
@@ -135,6 +150,10 @@ impl ConnectArgs {
 
   pub fn vpnc_script(&self) -> Option<String> {
     self.vpnc_script.clone()
+  }
+
+  pub fn split_tunnel(&self) -> Option<&SplitTunnelArgs> {
+    self.split_tunnel.as_ref()
   }
 
   pub fn user_agent(&self) -> Option<String> {
@@ -234,6 +253,7 @@ impl fmt::Debug for ConnectArgs {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("ConnectArgs")
       .field("vpnc_script", &self.vpnc_script)
+      .field("split_tunnel", &self.split_tunnel)
       .field(
         "client_auth_path",
         &(self.certificate.is_some() || self.sslkey.is_some()),
@@ -302,6 +322,11 @@ impl ConnectRequest {
 
   pub fn with_vpnc_script<T: Into<Option<String>>>(mut self, vpnc_script: T) -> Self {
     self.args.vpnc_script = vpnc_script.into();
+    self
+  }
+
+  pub fn with_split_tunnel(mut self, split_tunnel: Option<SplitTunnelArgs>) -> Self {
+    self.args.split_tunnel = split_tunnel;
     self
   }
 
@@ -424,7 +449,10 @@ pub struct UpdateLogLevelRequest(pub String);
 #[derive(Debug, Deserialize, Serialize)]
 pub enum WsRequest {
   SetTunnelStatisticsEnabled { enabled: bool },
+  SetWindowsPatchInterest { enabled: bool },
+  RefreshWindowsPatches { after: Option<u64> },
   Connect(Box<ConnectRequest>),
+  AbandonReconnect { attempt: u64 },
   Disconnect(DisconnectRequest),
   ClearDns,
   StopNonTunnelAttachment { connection_id: uuid::Uuid },
@@ -443,6 +471,8 @@ pub enum WsRequest {
 pub struct UpdateGuiRequest {
   pub path: String,
   pub checksum: String,
+  #[serde(default)]
+  pub variant: crate::gui::GuiVariant,
 }
 
 #[cfg(test)]
@@ -453,14 +483,14 @@ mod tests {
   use crate::os_profile::OsProfileBuilder;
   use crate::{
     gateway::Gateway,
-    session::{AuthenticatedGateway, GatewayAuthentication, InternalSessionPolicy},
+    session::{GatewayAuthentication, InternalSessionPolicy, desktop::AuthenticatedGateway},
   };
 
   fn test_request(info: ConnectInfo) -> ConnectRequest {
     let plan = ConnectionPlan::new(
       vec![AuthenticatedGateway {
         gateway: info.gateway().clone(),
-        binding: Some(crate::session::network::test_binding()),
+        binding: Some(crate::session::desktop::network::test_binding()),
         authentication: GatewayAuthentication::new("authcookie=secret-cookie&user=user".into(), "tunnel".into())
           .unwrap(),
       }],
@@ -528,7 +558,9 @@ mod tests {
 
   #[test]
   fn with_os_profile_sets_user_agent_from_profile() {
-    let profile = OsProfileBuilder::new(ClientOs::Linux).client_version("6.0.0").build();
+    let profile = OsProfileBuilder::new(ClientOs::Linux)
+      .client_version("6.0.0")
+      .build(crate::os_profile::test_snapshot());
 
     let req = test_request(test_connect_info()).with_os_profile(&profile);
 
@@ -537,7 +569,7 @@ mod tests {
 
   #[test]
   fn with_os_profile_sets_host_id_from_profile_runtime_identity() {
-    let profile = OsProfileBuilder::new(ClientOs::Linux).build();
+    let profile = OsProfileBuilder::new(ClientOs::Linux).build(crate::os_profile::test_snapshot());
 
     let req = test_request(test_connect_info()).with_os_profile(&profile);
 

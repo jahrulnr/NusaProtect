@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use common::constants::GP_SERVICE_LOCK_FILE;
+use common::paths::service_lock_file;
 use thiserror::Error;
 use tokio::fs;
 
@@ -45,7 +45,10 @@ impl LockFile {
       Ok(content) => {
         let url = format!("http://127.0.0.1:{}/health", content.trim());
 
-        match reqwest::get(&url).await {
+        let Ok(client) = crate::utils::request::client_builder().build() else {
+          return false;
+        };
+        match client.get(&url).send().await {
           Ok(resp) => resp.status().is_success(),
           Err(_) => false,
         }
@@ -106,7 +109,7 @@ impl LockInfo {
 }
 
 pub async fn gpservice_lock_info() -> Result<LockInfo, LockFileError> {
-  gpservice_lock_info_at(GP_SERVICE_LOCK_FILE).await
+  gpservice_lock_info_at(service_lock_file()).await
 }
 
 pub async fn gpservice_lock_info_at(path: impl AsRef<Path>) -> Result<LockInfo, LockFileError> {

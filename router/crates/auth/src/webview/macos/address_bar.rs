@@ -22,7 +22,7 @@ use objc2_web_kit::WKWebView;
 use super::super::address_bar::{LOADING_ADDRESS, display_address};
 
 static ADDRESS_TOOLBAR_KEY: u8 = 0;
-const ADDRESS_ITEM_ID: &str = "com.yuezk.gpauth.address";
+const ADDRESS_ITEM_ID: &str = "io.github.jahrulnr.nusaprotect.auth.address";
 
 define_class!(
   #[unsafe(super = NSTextView)]
@@ -174,7 +174,10 @@ pub(super) fn install(webview: &WKWebView) -> anyhow::Result<()> {
       OBJC_ASSOCIATION_RETAIN_NONATOMIC,
     );
   }
-  let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("com.yuezk.gpauth.toolbar"));
+  let toolbar = NSToolbar::initWithIdentifier(
+    NSToolbar::alloc(mtm),
+    &NSString::from_str("io.github.jahrulnr.nusaprotect.auth.toolbar"),
+  );
   toolbar.setAllowsUserCustomization(false);
   toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
   toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));

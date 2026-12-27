@@ -16,17 +16,18 @@ concurrency:
 
 jobs:
   build-backend:
-    name: Backend (${{ matrix.variant }})
+    name: Backend (${{ matrix.variant }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-22.04
-            variant: ubuntu22
-          - runner: ubuntu-latest
-            variant: latest
+          - { runner: ubuntu-22.04, variant: ubuntu22, arch: x86_64 }
+          - { runner: ubuntu-22.04-arm, variant: ubuntu22, arch: aarch64 }
+          # Not ubuntu-latest: a newer system there would leave 24.04 behind.
+          - { runner: ubuntu-24.04, variant: latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, variant: latest, arch: aarch64 }
     steps:
       - uses: actions/checkout@v4
 
@@ -46,7 +47,7 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: router
-          key: ${{ matrix.variant }}
+          key: ${{ matrix.variant }}-${{ matrix.arch }}
 
       - name: Guard GUI and backend versions match
         run: |
@@ -85,22 +86,23 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: nusaprotect-backend-linux-x86_64-${{ matrix.variant }}
+          name: nusaprotect-backend-linux-${{ matrix.arch }}-${{ matrix.variant }}
           if-no-files-found: error
-          path: .build/nusaprotect-backend-linux-x86_64.tar.gz
+          path: .build/nusaprotect-backend-linux-${{ matrix.arch }}.tar.gz
 
   build-frontend:
-    name: Frontend (${{ matrix.variant }})
+    name: Frontend (${{ matrix.variant }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-22.04
-            variant: ubuntu22
-          - runner: ubuntu-latest
-            variant: latest
+          - { runner: ubuntu-22.04, variant: ubuntu22, arch: x86_64 }
+          - { runner: ubuntu-22.04-arm, variant: ubuntu22, arch: aarch64 }
+          # Not ubuntu-latest: a newer system there would leave 24.04 behind.
+          - { runner: ubuntu-24.04, variant: latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, variant: latest, arch: aarch64 }
     steps:
       - uses: actions/checkout@v4
 
@@ -108,7 +110,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libssl-dev \
+            build-essential pkg-config libssl-dev libgnutls28-dev \
             libgtk-3-dev libwebkit2gtk-4.1-dev \
             libjavascriptcoregtk-4.1-dev librsvg2-dev \
             libsoup-3.0-dev patchelf
@@ -138,13 +140,235 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: nusaprotect-gui-linux-x86_64-${{ matrix.variant }}
+          name: nusaprotect-gui-linux-${{ matrix.arch }}-${{ matrix.variant }}
           if-no-files-found: error
           path: src-tauri/target/release/nusaprotect
 
-  publish:
-    name: Publish deb GitHub release
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config autoconf automake autopoint libtool \
+            libssl-dev zlib1g-dev liblz4-dev libxml2-dev libgnutls28-dev nettle-dev \
+            libp11-kit-dev libgmp-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libjavascriptcoregtk-4.1-dev librsvg2-dev libsoup-3.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            router
+            src-tauri
+      - run: cargo test --manifest-path router/Cargo.toml --workspace --exclude gpgui-helper --no-fail-fast
+      - run: mkdir -p dist && touch dist/index.html
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  test-linux:
+    name: Test on Linux (${{ matrix.arch }})
     needs: [build-backend, build-frontend]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64, deb: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64, deb: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: nusaprotect-backend-linux-${{ matrix.arch }}-latest
+          path: backend
+      - uses: actions/download-artifact@v4
+        with:
+          name: nusaprotect-gui-linux-${{ matrix.arch }}-latest
+          path: gui
+      - name: Package and install
+        run: |
+          mkdir unpacked && tar -xzf backend/*.tar.gz -C unpacked
+          scripts/package-deb.sh --version "$(cat VERSION)" --arch ${{ matrix.deb }} \
+            --backend-dir unpacked --gui gui/nusaprotect --output "nusaprotect_test_${{ matrix.deb }}.deb"
+          sudo apt-get update -q
+          sudo apt-get install -y ./nusaprotect_test_${{ matrix.deb }}.deb \
+            xvfb openbox xdotool imagemagick dnsutils iputils-ping dbus-x11
+      - name: Connect to a test gateway
+        run: |
+          Xvfb :9 -screen 0 1280x900x24 & sleep 2
+          DISPLAY=:9 openbox & sleep 1
+          sudo DISPLAY=:9 tests/e2e/linux.sh --gui "$USER" "$PWD/screenshots"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots-linux-${{ matrix.arch }}
+          path: screenshots
+
+  windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            arch: x64
+            msystem: UCRT64
+            subsystem: ucrt64
+            prefix: mingw-w64-ucrt-x86_64
+            cc: gcc
+          - runner: windows-11-arm
+            arch: arm64
+            msystem: CLANGARM64
+            subsystem: clangarm64
+            prefix: mingw-w64-clang-aarch64
+            cc: clang
+    env:
+      # The programs must start on a computer without Microsoft's C++ runtime.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            router
+            src-tauri
+          key: ${{ matrix.arch }}
+          cache-on-failure: true
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: >-
+            base-devel autoconf automake libtool gettext git
+            ${{ matrix.prefix }}-${{ matrix.cc }} ${{ matrix.prefix }}-pkgconf ${{ matrix.prefix }}-gnutls
+            ${{ matrix.prefix }}-libxml2 ${{ matrix.prefix }}-lz4
+      - name: Get the installer tool and the signed tunnel driver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install nsis --version=3.12.0 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Installing NSIS failed.' }
+          $zip = Join-Path $env:RUNNER_TEMP 'wintun.zip'
+          Invoke-WebRequest 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51') { throw 'Wintun checksum mismatch.' }
+          Expand-Archive $zip $env:RUNNER_TEMP
+          "GP_TEST_WINTUN_DLL=$env:RUNNER_TEMP\wintun\bin\${{ matrix.arch == 'x64' && 'amd64' || 'arm64' }}\wintun.dll" >> $env:GITHUB_ENV
+      - name: Build OpenConnect
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'native'
+          router/scripts/build-openconnect-windows.ps1 -MsysRoot '${{ steps.msys2.outputs.msys2-location }}' -MsysSubsystem ${{ matrix.subsystem }} -Prefix $prefix
+          "OPENCONNECT_WINDOWS_PREFIX=$prefix" >> $env:GITHUB_ENV
+      - name: Test its packet transport
+        shell: pwsh
+        run: router/scripts/test-openconnect-windows.ps1 -MsysRoot '${{ steps.msys2.outputs.msys2-location }}' -MsysSubsystem ${{ matrix.subsystem }} -Prefix $env:OPENCONNECT_WINDOWS_PREFIX
+      - name: Build the backend
+        run: cargo build --manifest-path router/Cargo.toml --release -p gpclient -p gpservice -p gpauth
+      - name: Build the app
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm tauri build --no-bundle
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          packaging/windows/build-installer.ps1 -Version (Get-Content VERSION).Trim() -Architecture ${{ matrix.arch }} `
+            -NativePrefix $env:OPENCONNECT_WINDOWS_PREFIX -MsysRoot '${{ steps.msys2.outputs.msys2-location }}' `
+            -MsysSubsystem ${{ matrix.subsystem }} -Wintun (Join-Path $env:RUNNER_TEMP 'wintun')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nusaprotect-windows-${{ matrix.arch }}
+          if-no-files-found: error
+          path: .build/*-setup.exe
+          include-hidden-files: true
+      - name: Install, connect to a test gateway and remove
+        shell: pwsh
+        run: tests/e2e/windows.ps1 -Installer (Get-Item .build/*-setup.exe).FullName -Screenshots screenshots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots-windows-${{ matrix.arch }}
+          path: screenshots
+      - name: Unit tests
+        run: cargo test --manifest-path router/Cargo.toml -p gpvpnc -p allowroute -p gphip -p gpapi --no-fail-fast
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, arch: arm64 }
+          - { runner: macos-15-intel, arch: x86_64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            router
+            src-tauri
+          key: ${{ matrix.arch }}
+          cache-on-failure: true
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install build dependencies
+        # Homebrew no longer builds packages for Intel, and compiling an
+        # upgrade takes hours, so Intel keeps the versions of the runner image.
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: ${{ matrix.arch == 'x86_64' && '1' || '' }}
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: |
+          brew install autoconf automake gettext libtool pkgconf gnutls libxml2 lz4
+          brew list --versions gnutls nettle libtasn1 p11-kit gmp libxml2 lz4 gettext
+          echo "$(brew --prefix gettext)/bin" >> "$GITHUB_PATH"
+          echo "ACLOCAL_PATH=$(brew --prefix gettext)/share/aclocal" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix libxml2)/lib/pkgconfig:$(brew --prefix gnutls)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Build the backend
+        run: cargo build --manifest-path router/Cargo.toml --release -p gpclient -p gpservice -p gpauth
+      - name: Build the app
+        run: make frontend
+      - name: Build the installer
+        run: |
+          packaging/macos/build-pkg.sh --version "$(cat VERSION)" \
+            --output ".build/NusaProtect_$(cat VERSION)_macos-${{ matrix.arch }}.pkg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nusaprotect-macos-${{ matrix.arch }}
+          if-no-files-found: error
+          path: .build/*.pkg
+          include-hidden-files: true
+      - name: Install, connect to a test gateway and remove
+        run: tests/e2e/macos.sh .build/*.pkg "$PWD/screenshots"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots-macos-${{ matrix.arch }}
+          path: screenshots
+      - name: Unit tests
+        run: cargo test --manifest-path router/Cargo.toml -p gpvpnc -p allowroute -p gphip -p gpapi --no-fail-fast
+
+  publish:
+    name: Publish the release
+    # Every package is installed and tried before any of them is published.
+    needs: [build-backend, build-frontend, unit-tests, test-linux, windows, macos]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -157,20 +381,8 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
-          name: nusaprotect-backend-linux-x86_64-latest
-          path: release-artifacts/latest/backend
-      - uses: actions/download-artifact@v4
-        with:
-          name: nusaprotect-gui-linux-x86_64-latest
-          path: release-artifacts/latest/frontend
-      - uses: actions/download-artifact@v4
-        with:
-          name: nusaprotect-backend-linux-x86_64-ubuntu22
-          path: release-artifacts/ubuntu22/backend
-      - uses: actions/download-artifact@v4
-        with:
-          name: nusaprotect-gui-linux-x86_64-ubuntu22
-          path: release-artifacts/ubuntu22/frontend
+          pattern: nusaprotect-*
+          path: artifacts
       - name: Read package version
         id: release
         shell: bash
@@ -209,7 +421,7 @@ jobs:
             echo "The changelog section for $VERSION is empty" >&2
             exit 1
           fi
-      - name: Build debs
+      - name: Build debs and collect installers
         if: steps.tag_check.outputs.should_publish == 'true'
         env:
           VERSION: ${{ steps.release.outputs.version }}
@@ -218,21 +430,23 @@ jobs:
           set -euo pipefail
           mkdir -p .build
           for variant in latest ubuntu22; do
-            unpacked="release-artifacts/${variant}/backend/unpacked"
-            mkdir -p "$unpacked"
-            tar -xzf "release-artifacts/${variant}/backend/nusaprotect-backend-linux-x86_64.tar.gz" -C "$unpacked"
-            if [ "$variant" = "ubuntu22" ]; then
-              output=".build/nusaprotect_${VERSION}_ubuntu22_amd64.deb"
-            else
-              output=".build/nusaprotect_${VERSION}_amd64.deb"
-            fi
-            scripts/package-deb.sh \
-              --version "$VERSION" \
-              --arch amd64 \
-              --backend-dir "$unpacked" \
-              --gui "release-artifacts/${variant}/frontend/nusaprotect" \
-              --output "$output"
+            for target in x86_64:amd64 aarch64:arm64; do
+              machine=${target%:*} arch=${target#*:}
+              unpacked="artifacts/unpacked/$variant-$arch"
+              mkdir -p "$unpacked"
+              tar -xzf "artifacts/nusaprotect-backend-linux-$machine-$variant/nusaprotect-backend-linux-$machine.tar.gz" -C "$unpacked"
+              suffix=
+              if [ "$variant" = ubuntu22 ]; then suffix=_ubuntu22; fi
+              scripts/package-deb.sh \
+                --version "$VERSION" \
+                --arch "$arch" \
+                --backend-dir "$unpacked" \
+                --gui "artifacts/nusaprotect-gui-linux-$machine-$variant/nusaprotect" \
+                --output ".build/nusaprotect_${VERSION}${suffix}_${arch}.deb"
+            done
           done
+          cp artifacts/nusaprotect-windows-*/*.exe artifacts/nusaprotect-macos-*/*.pkg .build/
+          (cd .build && sha256sum -- *.deb *.exe *.pkg > SHA256SUMS)
       - name: Publish apt repository
         if: steps.tag_check.outputs.should_publish == 'true'
         env:
@@ -257,16 +471,10 @@ jobs:
           else
             git init -b gh-pages "$repo"
           fi
-          scripts/apt-repo.sh \
-            --deb ".build/nusaprotect_${VERSION}_amd64.deb" \
-            --suite stable \
-            --repo "$repo" \
-            --key "$key"
-          scripts/apt-repo.sh \
-            --deb ".build/nusaprotect_${VERSION}_ubuntu22_amd64.deb" \
-            --suite jammy \
-            --repo "$repo" \
-            --key "$key"
+          for arch in amd64 arm64; do
+            scripts/apt-repo.sh --deb ".build/nusaprotect_${VERSION}_${arch}.deb" --suite stable --repo "$repo" --key "$key"
+            scripts/apt-repo.sh --deb ".build/nusaprotect_${VERSION}_ubuntu22_${arch}.deb" --suite jammy --repo "$repo" --key "$key"
+          done
           git -C "$repo" add -A
           git -C "$repo" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit -m "Publish apt repository for ${VERSION}"
@@ -284,8 +492,7 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$TAG" \
-            ".build/nusaprotect_${VERSION}_amd64.deb" \
-            ".build/nusaprotect_${VERSION}_ubuntu22_amd64.deb" \
+            .build/*.deb .build/*.exe .build/*.pkg .build/SHA256SUMS \
             --target "${GITHUB_SHA}" \
             --title "NusaProtect v${VERSION}" \
             --notes-file release-notes.md

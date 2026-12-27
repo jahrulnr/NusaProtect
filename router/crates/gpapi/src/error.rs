@@ -1,7 +1,13 @@
 use thiserror::Error;
 
 mod server_tls;
+pub(crate) use server_tls::certificate_problem;
 pub use server_tls::{ServerTlsError, ServerTlsErrorKind};
+
+/// An explicit server rejection, distinct from transport, TLS, and parsing failures.
+#[derive(Error, Debug)]
+#[error("Authentication was rejected")]
+pub struct AuthenticationRejected;
 
 #[derive(Error, Debug)]
 pub enum PortalError {

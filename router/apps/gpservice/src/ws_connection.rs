@@ -41,7 +41,7 @@ pub(crate) struct ConnectionControl {
   connection_id: Uuid,
   tx: mpsc::Sender<ConnectionCommand>,
   close_tx: watch::Sender<Option<CloseReason>>,
-  statistics: watch::Sender<Option<gpapi::session::tunnel::TunnelStatisticsSnapshot>>,
+  statistics: watch::Sender<Option<gpapi::session::desktop::tunnel::TunnelStatisticsSnapshot>>,
   statistics_enabled: Arc<AtomicBool>,
   committed: Arc<AtomicBool>,
 }
@@ -102,13 +102,15 @@ impl ConnectionControl {
     self.statistics.send_replace(None);
   }
 
-  pub fn publish_statistics(&self, snapshot: gpapi::session::tunnel::TunnelStatisticsSnapshot) {
+  pub fn publish_statistics(&self, snapshot: gpapi::session::desktop::tunnel::TunnelStatisticsSnapshot) {
     if self.statistics_enabled() && !self.is_closed() {
       self.statistics.send_replace(Some(snapshot));
     }
   }
 
-  pub fn subscribe_statistics(&self) -> watch::Receiver<Option<gpapi::session::tunnel::TunnelStatisticsSnapshot>> {
+  pub fn subscribe_statistics(
+    &self,
+  ) -> watch::Receiver<Option<gpapi::session::desktop::tunnel::TunnelStatisticsSnapshot>> {
     self.statistics.subscribe()
   }
 
@@ -408,6 +410,48 @@ async fn handle_client_message(
         return Ok(());
       }
 
+      if let WsRequest::SetWindowsPatchInterest { enabled } = &request {
+        #[cfg(windows)]
+        ctx.patch_checks.set_interest(control.connection_id(), *enabled);
+        #[cfg(not(windows))]
+        let _ = enabled;
+        control
+          .send(ConnectionCommand::Reply {
+            id,
+            result: ServiceResult::Accepted,
+          })
+          .map_err(|_| ())?;
+        return Ok(());
+      }
+      if let WsRequest::RefreshWindowsPatches { after } = &request {
+        #[cfg(windows)]
+        {
+          let checks = ctx.patch_checks.clone();
+          let control = control.clone();
+          let after = Some(after.unwrap_or(0));
+          tokio::spawn(async move {
+            let success = checks.refresh(after).await;
+            let result = if success {
+              ServiceResult::Accepted
+            } else {
+              ServiceResult::rejected(ServiceErrorCode::Internal, "Couldn’t check local updates.")
+            };
+            let _ = control.send(ConnectionCommand::Reply { id, result });
+          });
+        }
+        #[cfg(not(windows))]
+        {
+          let _ = after;
+          control
+            .send(ConnectionCommand::Reply {
+              id,
+              result: ServiceResult::rejected(ServiceErrorCode::InvalidRequest, "Windows patch checks are unavailable"),
+            })
+            .map_err(|_| ())?;
+        }
+        return Ok(());
+      }
+
       if let WsRequest::StoreEditedHipReportChunk(report) = request {
         let upload_id = report.upload_id.as_deref().and_then(|id| Uuid::parse_str(id).ok());
         let result = if report.upload_id.is_some() && upload_id.is_none() {
@@ -449,6 +493,7 @@ async fn handle_client_message(
                 offset: chunk.offset,
                 xml,
                 complete,
+                windows_updates: None,
               })
           })
           .unwrap_or_else(|| ServiceResult::rejected(ServiceErrorCode::InvalidRequest, "HIP preview is unavailable"));
@@ -465,6 +510,7 @@ async fn handle_client_message(
                 offset: 0,
                 xml,
                 complete,
+                windows_updates: None,
               },
               Err(_) => ServiceResult::rejected(ServiceErrorCode::Internal, "Submitted HIP report is unavailable"),
             },
@@ -499,6 +545,10 @@ async fn handle_client_message(
       }
 
       if let WsRequest::PreviewHipReport(preview) = request {
+        #[cfg(windows)]
+        if preview.client_os == gpapi::os_profile::ClientOs::Windows && matches!(preview.source, HipSource::Generated) {
+          ctx.patch_checks.check_if_due();
+        }
         let edited_report = if let HipSource::Edited { report_id } = &preview.source {
           let report_id = match Uuid::parse_str(report_id) {
             Ok(id) => id,
@@ -640,10 +690,12 @@ mod tests {
   use futures::{SinkExt, StreamExt};
   use gpapi::{
     service::{
+      event::WsEvent,
       request::{UpdateGuiRequest, UpdateLogLevelRequest, WsRequest},
       transport::{ClientMessage, ClientPrelude, NoiseInitiator, ServerMessage, ServerPrelude, ServiceResult},
       vpn_state::VpnState,
     },
+    session::desktop::tunnel::{TunnelConfiguration, TunnelPhase, TunnelState, TunnelTransport},
     utils::redact::Redaction,
   };
   use tokio::sync::watch;
@@ -654,8 +706,31 @@ mod tests {
     request_dispatcher::RequestDispatcher, routes, session_registry::SessionRegistry, ws_server::WsServerContext,
   };
 
+  fn large_tunnel() -> TunnelState {
+    let mut configuration = TunnelConfiguration::default();
+    configuration.included_routes.items = (0..5000).map(|i| format!("10.{}.{}.0/24", i / 256, i % 256)).collect();
+    configuration.included_routes.total_count = 5000;
+    TunnelState {
+      tunnel_id: Uuid::new_v4(),
+      sequence: 1,
+      phase: TunnelPhase::Connected,
+      configuration_revision: 1,
+      configuration: Some(configuration),
+      transport: TunnelTransport::IpsecEsp,
+      elapsed_ms: 0,
+    }
+  }
+
+  fn assert_trimmed(state: TunnelState) {
+    let config = state.configuration.unwrap();
+    assert!(config.truncated && config.included_routes.truncated);
+    assert_eq!(config.included_routes.total_count, 5000);
+    assert!(!config.included_routes.items.is_empty());
+    assert!(config.included_routes.items.len() < 5000);
+  }
+
   #[tokio::test]
-  async fn authenticates_attaches_and_replies_to_a_request() {
+  async fn oversized_tunnel_updates_keep_the_authenticated_connection_usable() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
     let credential = registry.issue(env!("CARGO_PKG_VERSION"), None).unwrap();
     let dispatcher = Arc::new(RequestDispatcher::new(
@@ -672,6 +747,8 @@ mod tests {
       dispatcher,
       &state_rx,
     ));
+    context.send_event(WsEvent::TunnelState(Some(large_tunnel()))).await;
+    let events = context.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -714,7 +791,42 @@ mod tests {
     let attached = noise
       .decrypt::<ServerMessage>(&receive_client_binary(&mut socket).await)
       .unwrap();
-    assert!(matches!(attached, ServerMessage::Attached { .. }));
+    let ServerMessage::Attached { snapshot, .. } = attached else {
+      panic!("expected initial snapshot");
+    };
+    assert_trimmed(snapshot.tunnel_state.unwrap());
+    events.send_event(WsEvent::TunnelState(Some(large_tunnel()))).await;
+    let update = noise
+      .decrypt::<ServerMessage>(&receive_client_binary(&mut socket).await)
+      .unwrap();
+    let ServerMessage::Event {
+      event: WsEvent::TunnelState(Some(state)),
+      revision,
+      ..
+    } = update
+    else {
+      panic!("expected tunnel update");
+    };
+    assert_trimmed(state);
+    let resync = ClientMessage::Resync {
+      last_event_revision: revision,
+    };
+    socket
+      .send(ClientFrame::Binary(noise.encrypt(&resync).unwrap().into()))
+      .await
+      .unwrap();
+    let reply = noise
+      .decrypt::<ServerMessage>(&receive_client_binary(&mut socket).await)
+      .unwrap();
+    let ServerMessage::Snapshot {
+      snapshot,
+      current_revision,
+    } = reply
+    else {
+      panic!("expected resync snapshot");
+    };
+    assert_eq!(current_revision, revision);
+    assert_trimmed(snapshot.tunnel_state.unwrap());
 
     let request_id = Uuid::new_v4();
     let request = ClientMessage::Request {
@@ -750,7 +862,7 @@ mod tests {
       .unwrap();
     assert!(matches!(reply, ServerMessage::Reply {
       id,
-      result: ServiceResult::TunnelStatisticsSnapshot(gpapi::session::tunnel::TunnelStatisticsSnapshot::Unavailable { reason: gpapi::session::tunnel::TunnelUnavailableReason::NoTunnel }),
+      result: ServiceResult::TunnelStatisticsSnapshot(gpapi::session::desktop::tunnel::TunnelStatisticsSnapshot::Unavailable { reason: gpapi::session::desktop::tunnel::TunnelUnavailableReason::NoTunnel }),
     } if id == statistics_id));
 
     let update_id = Uuid::new_v4();
@@ -761,6 +873,7 @@ mod tests {
       request: WsRequest::UpdateGui(UpdateGuiRequest {
         path: update_file.path().to_string_lossy().into_owned(),
         checksum: "invalid".to_owned(),
+        variant: gpapi::gui::GuiVariant::Tauri,
       }),
     };
     socket
@@ -775,7 +888,7 @@ mod tests {
       ServerMessage::Reply {
         id,
         result: ServiceResult::Rejected(ref rejection),
-      } if id == update_id && rejection.code() == gpapi::service::transport::ServiceErrorCode::ChecksumFailed
+      } if id == update_id && rejection.code() == gpapi::service::transport::ServiceErrorCode::InvalidRequest
     ));
 
     server.abort();

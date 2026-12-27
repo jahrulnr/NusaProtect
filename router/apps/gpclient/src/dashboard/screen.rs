@@ -15,7 +15,7 @@ use crossterm::{
   execute,
   terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use gpapi::session::tunnel::TunnelPhase;
+use gpapi::session::desktop::tunnel::TunnelPhase;
 use log::Level;
 use nix::unistd::{getpgrp, tcgetpgrp};
 use ratatui::{
@@ -67,7 +67,7 @@ impl Screen {
       context.terminal.try_clone()?,
       context.output.clone(),
       context.saved_stdout.clone(),
-      context.saved_stdin_flags,
+      context.saved_stdin_flags.bits(),
     )?;
     let terminal = Terminal::new(CrosstermBackend::new(context.output.try_clone()?))?;
     let mut screen = Self {
@@ -203,7 +203,7 @@ fn draw(
     let area = frame.area();
     if area.height < 8 || area.width < 24 {
       frame.render_widget(
-        Paragraph::new("GP Connect\nCtrl+C Disconnect").wrap(Wrap { trim: false }),
+        Paragraph::new("NusaProtect\nCtrl+C Disconnect").wrap(Wrap { trim: false }),
         area,
       );
       return;
@@ -219,7 +219,7 @@ fn draw(
     .areas(area);
     let view = if logs { "Live logs" } else { "Dashboard" };
     frame.render_widget(
-      Paragraph::new(format!(" GP Connect · {view}"))
+      Paragraph::new(format!(" NusaProtect · {view}"))
         .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
         .block(Block::default().borders(Borders::BOTTOM)),
       header,
@@ -317,7 +317,7 @@ fn footer_text(logs: bool, ending: &str, scrollable: bool, width: u16) -> Paragr
 fn notice_for_status(
   notice: Option<Notice>,
   phase: TunnelPhase,
-  transport: gpapi::session::tunnel::TunnelTransport,
+  transport: gpapi::session::desktop::tunnel::TunnelTransport,
 ) -> Notice {
   notice.unwrap_or_else(|| Notice {
     level: Level::Info,
@@ -345,7 +345,7 @@ mod tests {
 
   #[test]
   fn status_transitions_cannot_overwrite_an_existing_warning() {
-    use gpapi::session::tunnel::TunnelTransport;
+    use gpapi::session::desktop::tunnel::TunnelTransport;
     let warning = Notice {
       level: Level::Warn,
       message: "ESP unavailable; using SSL".into(),

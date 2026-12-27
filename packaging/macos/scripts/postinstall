@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+service=io.github.jahrulnr.nusaprotect.service
+/bin/launchctl enable "system/$service"
+/bin/launchctl bootstrap system "/Library/LaunchDaemons/$service.plist"
+exit 0

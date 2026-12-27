@@ -84,17 +84,18 @@ def rpm_packages(base_url):
     return ET.fromstring(unpack(content, location))
 
 
-def rpm_present(base_url, package, version, arch, release_matches, build_id=None):
+def rpm_present(base_url, package, version, arch, release_matches, *, sha256=None):
     namespace = {"rpm": "http://linux.duke.edu/metadata/common"}
     for entry in rpm_packages(base_url).findall("rpm:package", namespace):
         info = entry.find("rpm:version", namespace)
-        location = entry.find("rpm:location", namespace).get("href")
         if (entry.findtext("rpm:name", namespaces=namespace) != package or
                 entry.findtext("rpm:arch", namespaces=namespace) != arch or
                 info.get("ver") != version or not release_matches(info.get("rel", ""))):
             continue
-        if build_id is not None and not re.search(rf"(?:^|/)0*{build_id}-", location):
-            continue
+        if sha256 is not None:
+            digest = entry.find("rpm:checksum[@type='sha256']", namespace)
+            if digest is None or digest.text != sha256:
+                continue
         return True
     return False
 
@@ -254,9 +255,23 @@ class Copr:
                 raise Pending(f"Copr {chroot}: {status['state']}; {link}")
             base = build["repo_url"].rstrip("/") + "/" + chroot
             arch = chroot.rsplit("-", 1)[1]
+            # Pulp labels the signed RPM with the producing build and chroot.
+            artifacts = api("https://packages.redhat.com/api/pulp/public-copr/api/v3/content/rpm/packages/",
+                            pulp_label_select=f"build_id={args.build_id},chroot={chroot}",
+                            name=args.package, version=args.version, arch=arch, fields="release,sha256")
+            if not artifacts["count"]:
+                raise Pending(f"Waiting for the signed RPM from Copr build {args.build_id} for {chroot}")
+            if artifacts["count"] != 1:
+                raise Failed(f"Ambiguous RPMs from Copr build {args.build_id} for {chroot}")
+            artifact = artifacts["results"][0]
+            release = artifact["release"]
+            if release != args.revision and not release.startswith(args.revision + "."):
+                raise Failed(f"Copr build {args.build_id} has an unexpected RPM revision for {chroot}")
+            digest = artifact["sha256"]
+            if not digest or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise Failed(f"Missing signed RPM checksum for Copr build {args.build_id} for {chroot}")
             if not rpm_present(base, args.package, args.version, arch,
-                               lambda release: release == args.revision or release.startswith(args.revision + "."),
-                               build_id=args.build_id):
+                               lambda value: value == release, sha256=digest):
                 raise Pending(f"Waiting for Copr build {args.build_id} in {base}")
         return f"Copr build {args.build_id}: {len(build['chroots'])} targets built and published; {link}"
 

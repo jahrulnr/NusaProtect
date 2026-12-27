@@ -9,4 +9,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+log.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+socket2 = "0.6"

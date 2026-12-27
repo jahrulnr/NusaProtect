@@ -3,7 +3,6 @@ use std::{
   io::ErrorKind,
   os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
   path::{Path, PathBuf},
-  time::Duration,
 };
 
 use anyhow::{Context, bail};
@@ -14,26 +13,15 @@ use tokio::{
   time::timeout,
 };
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-use log::warn;
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", test))]
-use std::ffi::OsStr;
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-use std::process::{Command, Output};
-
-const CALLBACK_SCHEME: &str = "globalprotectcallback";
-const PROTOCOL_MAGIC: &[u8; 4] = b"GPAC";
-const PROTOCOL_VERSION: u8 = 1;
-const MAX_CALLBACK_SIZE: usize = 1024 * 1024;
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
-
-// Acceptance acknowledges delivery, including an authentication failure.
-const STATUS_ACCEPTED: u8 = 0;
-const STATUS_INVALID_CALLBACK: u8 = 1;
-const STATUS_UNSUPPORTED_VERSION: u8 = 2;
+mod protocol;
+pub use protocol::validate_auth_callback;
+use protocol::*;
 
 #[cfg(target_os = "macos")]
 mod macos;
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", test))]
+mod xdg;
 
 pub struct AuthCallbackReceiver {
   listener: UnixListener,
@@ -102,87 +90,12 @@ impl Drop for AuthCallbackReceiver {
 }
 
 pub async fn forward_auth_callback(callback: &str) -> anyhow::Result<()> {
-  validate_callback(callback)?;
+  validate_auth_callback(callback)?;
   forward_auth_callback_to(callback, &callback_socket_path()).await
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-pub fn ensure_auth_callback_handler() -> anyhow::Result<()> {
-  const MIME_TYPE: &str = "x-scheme-handler/globalprotectcallback";
-  const HANDLER: &str = "nusaprotect.desktop";
-
-  ensure_lxqt_mime_tool()?;
-
-  let current_handler = query_callback_handler(MIME_TYPE)?;
-  if !should_register_handler(&current_handler) {
-    return Ok(());
-  }
-
-  let output = Command::new("xdg-mime")
-    .args(["default", HANDLER, MIME_TYPE])
-    .output()
-    .context("xdg-mime is required for external-browser authentication")?;
-  if !output.status.success() {
-    log_command_failure("register callback handler", &output);
-    bail!("Failed to register the globalprotectcallback URL handler");
-  }
-  if query_callback_handler(MIME_TYPE)? != HANDLER {
-    bail!("The globalprotectcallback URL handler registration did not take effect");
-  }
-
-  Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-fn query_callback_handler(mime_type: &str) -> anyhow::Result<String> {
-  let output = Command::new("xdg-mime")
-    .args(["query", "default", mime_type])
-    .output()
-    .context("xdg-mime is required for external-browser authentication")?;
-  if !output.status.success() {
-    log_command_failure("query callback handler", &output);
-    bail!("Failed to query the globalprotectcallback URL handler");
-  }
-  Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-fn ensure_lxqt_mime_tool() -> anyhow::Result<()> {
-  if !is_lxqt_desktop(std::env::var_os("XDG_CURRENT_DESKTOP").as_deref()) {
-    return Ok(());
-  }
-
-  let result = Command::new("qtxdg-mat").args(["defapp", "--help"]).output();
-  match result {
-    Ok(output) if output.status.success() => Ok(()),
-    Ok(output) => {
-      let stderr = String::from_utf8_lossy(&output.stderr);
-      warn!(
-        "qtxdg-mat readiness check failed with {}: {}",
-        output.status,
-        stderr.trim()
-      );
-      bail!("Install qtxdg-tools for browser SSO.")
-    }
-    Err(err) => {
-      warn!("Failed to run qtxdg-mat readiness check: {err}");
-      bail!("Install qtxdg-tools for browser SSO.")
-    }
-  }
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", test))]
-fn is_lxqt_desktop(current_desktop: Option<&OsStr>) -> bool {
-  current_desktop
-    .and_then(OsStr::to_str)
-    .is_some_and(|desktop| desktop.split(':').any(|name| name.eq_ignore_ascii_case("lxqt")))
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-fn log_command_failure(action: &str, output: &Output) {
-  let stderr = String::from_utf8_lossy(&output.stderr);
-  warn!("xdg-mime failed to {action} with {}: {}", output.status, stderr.trim());
-}
+pub use xdg::ensure_auth_callback_handler;
 
 #[cfg(target_os = "macos")]
 pub fn ensure_auth_callback_handler() -> anyhow::Result<()> {
@@ -199,17 +112,8 @@ pub fn ensure_auth_callback_handler() -> anyhow::Result<()> {
   Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", test))]
-fn should_register_handler(current_handler: &str) -> bool {
-  // Claim the handler whenever we are about to perform browser auth and the
-  // current default is not ours. Leftover handlers (e.g. an uninstalled
-  // upstream client still holding the default) would otherwise swallow the
-  // callback and leave the authentication hanging.
-  current_handler != "nusaprotect.desktop"
-}
-
 async fn forward_auth_callback_to(callback: &str, socket_path: &Path) -> anyhow::Result<()> {
-  validate_callback(callback)?;
+  validate_auth_callback(callback)?;
 
   let (version, status) = timeout(IO_TIMEOUT, async {
     let mut stream = UnixStream::connect(socket_path)
@@ -320,62 +224,9 @@ fn remove_stale_socket(socket_path: &Path) -> anyhow::Result<()> {
   Ok(())
 }
 
-fn validate_callback(callback: &str) -> anyhow::Result<()> {
-  if callback.len() > MAX_CALLBACK_SIZE {
-    bail!("Authentication callback exceeds the maximum supported size");
-  }
-
-  let Some((scheme, data)) = callback.split_once(':') else {
-    bail!("Authentication callback URL is invalid");
-  };
-  if scheme != CALLBACK_SCHEME || data.is_empty() {
-    bail!("Authentication callback URL is invalid");
-  }
-
-  Ok(())
-}
-
-enum CallbackReadError {
-  UnsupportedVersion,
-  Invalid,
-  Io,
-}
-
-async fn read_callback(stream: &mut UnixStream) -> Result<String, CallbackReadError> {
-  let mut magic = [0_u8; 4];
-  stream.read_exact(&mut magic).await.map_err(|_| CallbackReadError::Io)?;
-  if &magic != PROTOCOL_MAGIC {
-    return Err(CallbackReadError::Invalid);
-  }
-
-  let version = stream.read_u8().await.map_err(|_| CallbackReadError::Io)?;
-  if version != PROTOCOL_VERSION {
-    return Err(CallbackReadError::UnsupportedVersion);
-  }
-
-  let length = stream.read_u32().await.map_err(|_| CallbackReadError::Io)? as usize;
-  if length == 0 || length > MAX_CALLBACK_SIZE {
-    return Err(CallbackReadError::Invalid);
-  }
-
-  let mut payload = vec![0; length];
-  stream
-    .read_exact(&mut payload)
-    .await
-    .map_err(|_| CallbackReadError::Io)?;
-  let callback = String::from_utf8(payload).map_err(|_| CallbackReadError::Invalid)?;
-  validate_callback(&callback).map_err(|_| CallbackReadError::Invalid)?;
-  Ok(callback)
-}
-
-async fn write_response(stream: &mut UnixStream, status: u8) -> anyhow::Result<()> {
-  stream.write_u8(PROTOCOL_VERSION).await?;
-  stream.write_u8(status).await?;
-  Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+  use std::time::Duration;
   use tempfile::tempdir;
 
   use super::*;
@@ -384,28 +235,10 @@ mod tests {
 
   #[test]
   fn validates_supported_callback_scheme() {
-    assert!(validate_callback(VALID_CALLBACK).is_ok());
-    assert!(validate_callback("https://example.com").is_err());
-    assert!(validate_callback("globalprotectcallback:").is_err());
-    assert!(validate_callback(&format!("globalprotectcallback:{}", "x".repeat(MAX_CALLBACK_SIZE))).is_err());
-  }
-
-  #[test]
-  fn registers_unless_we_are_the_default() {
-    assert!(should_register_handler(""));
-    assert!(should_register_handler("gpgui.desktop"));
-    assert!(should_register_handler("gp.desktop"));
-    assert!(should_register_handler("other-vpn.desktop"));
-    assert!(!should_register_handler("nusaprotect.desktop"));
-  }
-
-  #[test]
-  fn detects_lxqt_desktop_session() {
-    assert!(is_lxqt_desktop(Some(OsStr::new("LXQt"))));
-    assert!(is_lxqt_desktop(Some(OsStr::new("LXQt:KDE"))));
-    assert!(is_lxqt_desktop(Some(OsStr::new("lxqt"))));
-    assert!(!is_lxqt_desktop(Some(OsStr::new("LXDE"))));
-    assert!(!is_lxqt_desktop(None));
+    assert!(validate_auth_callback(VALID_CALLBACK).is_ok());
+    assert!(validate_auth_callback("https://example.com").is_err());
+    assert!(validate_auth_callback("globalprotectcallback:").is_err());
+    assert!(validate_auth_callback(&format!("globalprotectcallback:{}", "x".repeat(MAX_CALLBACK_SIZE))).is_err());
   }
 
   #[tokio::test]

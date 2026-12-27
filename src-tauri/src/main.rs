@@ -4,5 +4,5 @@
 use nusaprotect::cli;
 
 fn main() {
-  cli::run()
+    cli::run()
 }

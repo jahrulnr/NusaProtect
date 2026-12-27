@@ -106,8 +106,8 @@ case $host_os in
     # MINGW_HAS_SECURE_API may only work on newer MinGW:
     # https://stackoverflow.com/a/51977723
     AC_DEFINE(MINGW_HAS_SECURE_API, 1, [Try to make getenv_s and _putenv_s available])
-    AC_CHECK_DECL(_putenv_s, [AC_DEFINE(HAVE_PUTENV_S_DECL, 1, [MinGW declares _putenv_s])], [], [#include <sec_api/stdlib_s.h>])
-    AC_CHECK_DECL(getenv_s, [AC_DEFINE(HAVE_GETENV_S_DECL, 1, [MinGW declares getenv_s])], [], [#include <sec_api/stdlib_s.h>])
+    AC_CHECK_DECL(_putenv_s, [AC_DEFINE(HAVE_PUTENV_S_DECL, 1, [MinGW declares _putenv_s])], [], [#include <stdlib.h>])
+    AC_CHECK_DECL(getenv_s, [AC_DEFINE(HAVE_GETENV_S_DECL, 1, [MinGW declares getenv_s])], [], [#include <stdlib.h>])
     ;;
  *darwin*)
     system_pcsc_libs="-Wl,-framework -Wl,PCSC"
@@ -152,6 +152,13 @@ fi
 
 AM_CONDITIONAL(BUILD_NSIS, [ test "$build_nsis" = "yes" ])
 AM_CONDITIONAL(OPENCONNECT_WINTUN, [ test "${wintun_arch}" != "" ])
+
+AC_ARG_WITH([wintun-tunnel-type],
+	[AS_HELP_STRING([--with-wintun-tunnel-type=NAME],
+	  [Wintun adapter tunnel type (default: OpenConnect)])],
+	[], [with_wintun_tunnel_type="OpenConnect"])
+AC_DEFINE_UNQUOTED(WINTUN_TUNNEL_TYPE, L"${with_wintun_tunnel_type}",
+	[Wintun adapter tunnel type])
 
 AC_ARG_WITH([external-browser],
 	[AS_HELP_STRING([--with-external-browser],
@@ -333,6 +340,8 @@ AC_LINK_IFELSE([AC_LANG_PROGRAM([#include <time.h>],[[
 if test "$have_win" = yes; then
    # Checking "properly" for __attribute__((dllimport,stdcall)) functions is non-trivial
    LIBS="$LIBS -lws2_32 -lshlwapi -lsecur32 -liphlpapi"
+   # MinGW time headers use winpthreads for the 64-bit clock entrypoint.
+   AC_SEARCH_LIBS([clock_gettime64], [winpthread])
    AC_MSG_CHECKING([For localtime_s])
    AC_LINK_IFELSE([AC_LANG_PROGRAM([#include <time.h>],[[
 	struct tm tm;

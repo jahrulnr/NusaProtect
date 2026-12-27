@@ -27,7 +27,6 @@
 #include <inttypes.h>
 
 #ifdef _WIN32
-#include <sec_api/stdlib_s.h> /* errno_t, size_t */
 #ifndef HAVE_GETENV_S_DECL
 errno_t getenv_s(
 	size_t     *ret_required_buf_size,
@@ -461,7 +460,7 @@ int dumb_socketpair(OPENCONNECT_CMD_SOCKET socks[2], int make_overlapped)
                 case 3:
                     n = 0; /* Current directory */
                     break;
-                case 4:
+                default:
                     goto fallback;
                 }
 

@@ -1,13 +1,11 @@
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 use auth::forward_auth_callback;
 use auth::{BrowserAuthenticator, auth_prelogin};
 use clap::Parser;
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 use clap::Subcommand;
 #[cfg(feature = "webview-auth")]
 use gpapi::auth::AuthWindowTheme;
-#[cfg(not(target_os = "macos"))]
-use gpapi::utils::openssl;
 use gpapi::{
   auth::{AuthenticationCancelled, SamlAuthData, SamlAuthResult},
   clap::{Args, InfoLevelVerbosity, args::Os, handle_error},
@@ -20,8 +18,6 @@ use gpapi::{
 use log::info;
 use serde_json::json;
 use std::net::IpAddr;
-#[cfg(not(target_os = "macos"))]
-use tempfile::NamedTempFile;
 
 const VERSION: &str = concat!(
   env!("CARGO_PKG_VERSION"),
@@ -54,7 +50,7 @@ See 'npauth -h' for more information.
 "
 )]
 struct Cli {
-  #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+  #[cfg(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
   #[command(subcommand)]
   command: Option<CliCommand>,
 
@@ -90,7 +86,7 @@ struct Cli {
   key_password: Option<String>,
 
   #[cfg(not(target_os = "macos"))]
-  #[arg(long, help = "Get around the OpenSSL `unsafe legacy renegotiation` error")]
+  #[arg(long, hide = true)]
   fix_openssl: bool,
 
   #[arg(long, help = "Ignore TLS errors")]
@@ -139,7 +135,7 @@ struct Cli {
   verbose: InfoLevelVerbosity,
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 #[derive(Subcommand)]
 enum CliCommand {
   #[command(hide = true)]
@@ -150,11 +146,6 @@ enum CliCommand {
 }
 
 impl Args for Cli {
-  #[cfg(not(target_os = "macos"))]
-  fn fix_openssl(&self) -> bool {
-    self.fix_openssl
-  }
-
   fn ignore_tls_errors(&self) -> bool {
     self.ignore_tls_errors
   }
@@ -165,19 +156,12 @@ impl Args for Cli {
 }
 
 impl Cli {
-  #[cfg(not(target_os = "macos"))]
-  fn prepare_openssl(&self) -> anyhow::Result<Option<NamedTempFile>> {
+  async fn run(&self) -> anyhow::Result<()> {
+    #[cfg(not(target_os = "macos"))]
     if self.fix_openssl {
-      info!("Fixing OpenSSL environment");
-      let file = openssl::fix_openssl_env()?;
-
-      return Ok(Some(file));
+      log::warn!("--fix-openssl is deprecated and has no effect. It will be removed in a future release.");
     }
 
-    Ok(None)
-  }
-
-  async fn run(&self) -> anyhow::Result<()> {
     if self.browser_listen.is_some()
       && !matches!(self.browser.as_deref(), Some(browser) if browser.eq_ignore_ascii_case("manual") || browser.eq_ignore_ascii_case("remote"))
     {
@@ -190,8 +174,6 @@ impl Cli {
 
     #[cfg(feature = "webview-auth")]
     gpapi::utils::env_utils::patch_gui_runtime_env(self.hidpi);
-    #[cfg(not(target_os = "macos"))]
-    let openssl_conf = self.prepare_openssl()?;
 
     let server = normalize_server(self.server.as_deref().expect("server is required for authentication"))?;
     let gp_params = self.build_gp_params();
@@ -231,8 +213,6 @@ impl Cli {
 
       print_auth_result(auth_result, Some(&auth_host_id));
 
-      #[cfg(not(target_os = "macos"))]
-      drop(openssl_conf);
       return Ok(());
     }
 
@@ -244,8 +224,6 @@ impl Cli {
       self.clean,
       self.window_title.clone(),
       self.window_theme,
-      #[cfg(not(target_os = "macos"))]
-      openssl_conf,
     )
     .await?;
 
@@ -264,13 +242,10 @@ impl Cli {
 
   fn build_os_profile(&self) -> OsProfile {
     let mut builder = OsProfile::builder(ClientOs::from(self.os));
-    if let Some(host_id) = self.host_id.as_deref() {
-      builder = builder.host_id_override(host_id);
-    }
     if let Some(client_version) = self.client_version.as_deref() {
       builder = builder.client_version(client_version);
     }
-    builder.build()
+    gpapi::os_profile::desktop::collect_profile(builder, self.host_id.as_deref())
   }
 
   fn external_browser_requested(&self) -> bool {
@@ -296,9 +271,23 @@ fn init_logger(cli: &Cli) {
 }
 
 pub async fn run() {
+  #[cfg(not(windows))]
   let cli = Cli::parse();
+  #[cfg(windows)]
+  let cli = match gpapi::process::auth_bootstrap::receive_arguments().await {
+    Ok(Some(args)) => Cli::parse_from(
+      std::env::args_os()
+        .take(1)
+        .chain(args.into_iter().map(std::ffi::OsString::from)),
+    ),
+    Ok(None) => Cli::parse(),
+    Err(error) => {
+      eprintln!("Could not read Windows authentication launch arguments: {error}");
+      std::process::exit(1);
+    }
+  };
 
-  #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+  #[cfg(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
   if let Some(CliCommand::AuthCallback { callback }) = &cli.command {
     if let Err(err) = forward_auth_callback(callback).await {
       eprintln!("Failed to forward authentication callback: {err}");
@@ -342,9 +331,13 @@ mod tests {
   use super::*;
 
   #[test]
-  fn openssl_option_is_available_only_on_supported_platforms() {
+  fn deprecated_openssl_option_remains_supported_but_hidden() {
     let result = Cli::try_parse_from(["gpauth", "portal.example.com", "--fix-openssl"]);
     assert_eq!(result.is_ok(), !cfg!(target_os = "macos"));
+    for flag in ["-h", "--help"] {
+      let help = Cli::try_parse_from(["gpauth", flag]).err().unwrap().to_string();
+      assert!(!help.contains("--fix-openssl"));
+    }
   }
 
   #[test]
@@ -352,12 +345,13 @@ mod tests {
     use gpapi::error::ServerTlsErrorKind;
     let tls = ServerTlsError {
       server: "https://vpn.example.com".into(),
-      kind: ServerTlsErrorKind::LegacyRenegotiation,
+      kind: ServerTlsErrorKind::Certificate,
+      reason: None,
     };
     let outcome = auth_outcome(Err(anyhow::Error::new(tls).context("retry failed")), None);
     assert_eq!(
       serde_json::to_value(outcome).unwrap(),
-      json!({"serverTlsError": {"server": "https://vpn.example.com", "kind": "legacyRenegotiation"}})
+      json!({"serverTlsError": {"server": "https://vpn.example.com", "kind": "certificate"}})
     );
     assert_eq!(
       serde_json::to_value(auth_outcome(Err(anyhow::anyhow!("rejected")), None)).unwrap(),
@@ -370,6 +364,7 @@ mod tests {
     let error = ServerTlsError {
       server: "https://vpn.example.com".into(),
       kind: gpapi::error::ServerTlsErrorKind::ClientCertificateRequired,
+      reason: None,
     };
     let outcome = auth_outcome(Err(anyhow::Error::new(error).context("retry failed")), None);
     assert_eq!(
@@ -404,7 +399,7 @@ mod tests {
   }
 
   #[test]
-  #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+  #[cfg(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
   fn callback_arguments_parse_separately() {
     let cli = Cli::try_parse_from([
       "gpauth",
@@ -505,13 +500,13 @@ mod tests {
       "gpauth",
       "portal.example.com",
       "--window-title",
-      "GP Connect Login",
+      "NusaProtect Login",
       "--window-theme",
       "dark",
     ])
     .expect("gpauth window options should parse");
 
-    assert_eq!(cli.window_title.as_deref(), Some("GP Connect Login"));
+    assert_eq!(cli.window_title.as_deref(), Some("NusaProtect Login"));
     assert_eq!(cli.window_theme, AuthWindowTheme::Dark);
   }
 }

@@ -42,6 +42,9 @@ impl<'a> DisconnectHandler<'a> {
       });
     };
 
+    #[cfg(target_os = "linux")]
+    common::binary_paths::recover_split_dns();
+
     // sleep, to give the client and service time to disconnect
     if let Some(wait) = self.args.wait {
       thread::sleep(Duration::from_secs(wait));

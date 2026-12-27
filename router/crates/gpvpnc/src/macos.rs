@@ -1,13 +1,246 @@
+use crate::split::{Plan, Proxy, SplitTunnel, scutil_values};
 use std::{
-  io::{self, BufRead, BufReader, Read},
+  fs,
+  io::{self, BufRead, BufReader, Read, Write},
+  net::IpAddr,
   process::{Command, Stdio},
+  sync::Arc,
   thread,
 };
 
 const VPNC_SCRIPT: &str = include_str!("macos-vpnc-script.sh");
+/// Port 53 first, because every program honours it. Another resolver may hold
+/// it (dnsmasq); then the system resolver is told the port instead.
+const PROXY: [&str; 2] = ["127.0.0.1:53", "127.0.0.1:0"];
+/// The physical host route to the gateway outlives the tunnel interface, so it
+/// is written down for the next start to remove after a crash.
+const GATEWAY_RECORD: &str = "/var/run/nusaprotect.gateway";
+const SOURCE_SERVICE: &str = "NusaProtectSourceService";
 
-pub fn configure_network(reason: &str, environment: &[(String, Option<String>)]) -> io::Result<()> {
-  run_script(VPNC_SCRIPT, reason, environment)
+pub struct NetworkConfigurator {
+  split: SplitTunnel,
+  active: Option<Active>,
+}
+struct Active {
+  tunnel: String,
+  environment: Vec<(String, Option<String>)>,
+  _proxy: Option<Proxy>,
+}
+
+impl NetworkConfigurator {
+  pub fn new(split: SplitTunnel) -> Self {
+    Self { split, active: None }
+  }
+
+  pub fn configure(&mut self, reason: &str, environment: &[(String, Option<String>)]) -> io::Result<()> {
+    match reason {
+      "connect" | "reconnect" => {
+        self.disconnect()?;
+        let mut proxy = Proxy::bind(&PROXY.map(|address| address.parse().expect("constant address")))?;
+        let plan = Plan::new(environment, &self.split, proxy.address())?;
+        let tunnel = variable(environment, "TUNDEV").to_owned();
+        let running = if plan.tunnel_dns.is_empty() {
+          None
+        } else {
+          let interface = tunnel.clone();
+          proxy.start(
+            &plan,
+            &self.split,
+            &tunnel,
+            Arc::new(TunnelRoutes(tunnel.clone())),
+            move || system_resolvers(&interface),
+          )?;
+          Some(proxy)
+        };
+        if let Err(error) = fs::write(GATEWAY_RECORD, variable(environment, "VPNGATEWAY")) {
+          log::warn!("Could not record the VPN gateway route: {error}");
+        }
+        // Set first, so a failed script is still undone.
+        self.active = Some(Active {
+          tunnel,
+          environment: plan.environment,
+          _proxy: running,
+        });
+        let environment = self.active.as_ref().expect("just set").environment.clone();
+        run_script(VPNC_SCRIPT, "connect", &environment)?;
+        flush_dns_cache();
+        Ok(())
+      }
+      "disconnect" => self.disconnect(),
+      _ => run_script(VPNC_SCRIPT, reason, environment),
+    }
+  }
+
+  fn disconnect(&mut self) -> io::Result<()> {
+    let Some(active) = self.active.take() else {
+      return Ok(());
+    };
+    let result = run_script(VPNC_SCRIPT, "disconnect", &active.environment);
+    if result.is_err() {
+      // DNS that points at a closed listener would take the machine offline.
+      remove_services(|tunnel| tunnel == active.tunnel);
+    }
+    let _ = fs::remove_file(GATEWAY_RECORD);
+    drop(active);
+    flush_dns_cache();
+    result
+  }
+}
+
+impl Drop for NetworkConfigurator {
+  fn drop(&mut self) {
+    if let Err(error) = self.disconnect() {
+      log::warn!("Could not restore the macOS network configuration: {error}");
+    }
+  }
+}
+
+/// Undo what a killed service left behind. The tunnel interface and its routes
+/// die with the process; resolver settings and the gateway route do not.
+pub fn recover() {
+  let removed = remove_services(|_| true);
+  if let Ok(gateway) = fs::read_to_string(GATEWAY_RECORD) {
+    if let Ok(gateway) = gateway.trim().parse::<IpAddr>() {
+      let _ = route("delete", &gateway.to_string(), None);
+    }
+    let _ = fs::remove_file(GATEWAY_RECORD);
+  }
+  if removed > 0 {
+    log::info!("Removed DNS settings left by an earlier VPN session");
+    flush_dns_cache();
+  }
+}
+
+fn variable<'a>(environment: &'a [(String, Option<String>)], key: &str) -> &'a str {
+  environment
+    .iter()
+    .find(|(name, _)| name == key)
+    .and_then(|(_, value)| value.as_deref())
+    .unwrap_or("")
+}
+
+fn scutil(commands: &str) -> io::Result<String> {
+  let mut child = Command::new("/usr/sbin/scutil")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()?;
+  child
+    .stdin
+    .take()
+    .expect("stdin is piped")
+    .write_all(format!("{commands}\nquit\n").as_bytes())?;
+  Ok(String::from_utf8_lossy(&child.wait_with_output()?.stdout).into_owned())
+}
+
+/// Remove resolver services that this program published. Its own marker, not
+/// the utun name, says whose they are: other VPNs use utun as well.
+fn remove_services(owned: impl Fn(&str) -> bool) -> usize {
+  let listed = scutil("list State:/Network/Service/utun[0-9]*/IPv4").unwrap_or_default();
+  let mut removed = 0;
+  for tunnel in listed
+    .lines()
+    .filter_map(|line| line.split("/Service/").nth(1)?.strip_suffix("/IPv4"))
+  {
+    let service = format!("State:/Network/Service/{tunnel}");
+    let marked =
+      scutil(&format!("show {service}/IPv4")).is_ok_and(|text| !scutil_values(&text, SOURCE_SERVICE).is_empty());
+    if marked && owned(tunnel) {
+      let _ = scutil(&format!("remove {service}/DNS\nremove {service}/IPv4"));
+      removed += 1;
+    }
+  }
+  removed
+}
+
+/// Resolvers of the network under the tunnel, read again on every use because
+/// the user can switch networks. A manual setting wins over DHCP.
+fn system_resolvers(tunnel: &str) -> Vec<IpAddr> {
+  let show = |key: String| scutil(&format!("show {key}")).unwrap_or_default();
+  let source = scutil_values(&show(format!("State:/Network/Service/{tunnel}/IPv4")), SOURCE_SERVICE)
+    .into_iter()
+    .next()
+    .or_else(|| {
+      scutil_values(&show("State:/Network/Global/IPv4".into()), "PrimaryService")
+        .into_iter()
+        .next()
+    });
+  let Some(source) = source.filter(|source| source != tunnel) else {
+    return Vec::new();
+  };
+  for scope in ["Setup", "State"] {
+    let servers: Vec<IpAddr> = scutil_values(
+      &show(format!("{scope}:/Network/Service/{source}/DNS")),
+      "ServerAddresses",
+    )
+    .iter()
+    .filter_map(|address| address.parse().ok())
+    .filter(|server| !uses_interface(*server, tunnel))
+    .collect();
+    if !servers.is_empty() {
+      return servers;
+    }
+  }
+  Vec::new()
+}
+
+fn uses_interface(destination: IpAddr, interface: &str) -> bool {
+  let family = if destination.is_ipv4() { "-inet" } else { "-inet6" };
+  Command::new("/sbin/route")
+    .args(["-n", "get", family, &destination.to_string()])
+    .output()
+    .is_ok_and(|output| {
+      String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.trim() == format!("interface: {interface}"))
+    })
+}
+
+fn route(action: &str, address: &str, interface: Option<&str>) -> io::Result<()> {
+  let family = if address.contains(':') { "-inet6" } else { "-inet" };
+  let mut command = Command::new("/sbin/route");
+  command.args(["-n", action, family, "-host", address]);
+  if let Some(interface) = interface {
+    command.args(["-interface", interface]);
+  }
+  let output = command.output()?;
+  if output.status.success() {
+    Ok(())
+  } else {
+    Err(io::Error::other(
+      String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    ))
+  }
+}
+
+struct TunnelRoutes(String);
+impl allowroute::engine::RouteCtl for TunnelRoutes {
+  fn add(&self, cidr: &str) -> io::Result<()> {
+    let address = cidr.split('/').next().unwrap_or_default();
+    match route("add", address, Some(&self.0)) {
+      Err(error) if error.to_string().contains("File exists") => Ok(()),
+      result => result,
+    }
+  }
+  fn del(&self, cidr: &str) {
+    let address = cidr.split('/').next().unwrap_or_default();
+    if let Err(error) = route("delete", address, Some(&self.0)) {
+      log::warn!("Could not remove the tunnel route for {cidr}: {error}");
+    }
+  }
+}
+
+fn flush_dns_cache() {
+  for (program, arguments) in [
+    ("/usr/bin/dscacheutil", &["-flushcache"][..]),
+    ("/usr/bin/killall", &["-HUP", "mDNSResponder"][..]),
+  ] {
+    let _ = Command::new(program)
+      .args(arguments)
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .status();
+  }
 }
 
 fn run_script(script: &str, reason: &str, environment: &[(String, Option<String>)]) -> io::Result<()> {
@@ -229,3 +462,7 @@ mod tests {
     assert!(run_script("exit 23", "connect", &environment).is_err());
   }
 }
+
+#[cfg(test)]
+#[path = "macos_dns_tests.rs"]
+mod dns_tests;

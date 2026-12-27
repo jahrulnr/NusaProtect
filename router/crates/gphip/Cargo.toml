@@ -15,5 +15,12 @@ serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
 uuid = { workspace = true, features = ["v5"] }
-uzers.workspace = true
 xmltree.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+uzers.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+base64.workspace = true
+windows = { version = "0.62", features = ["Win32_Networking_ActiveDirectory", "Win32_System_SystemInformation"] }
+log.workspace = true

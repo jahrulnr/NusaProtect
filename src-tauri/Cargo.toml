@@ -1,9 +1,9 @@
 [package]
 name = "nusaprotect"
-version = "3.2.0"
+version = "3.8.0"
 authors = ["Elane Faisal-Sage <elane@linux.com>", "Jahrulnr"]
 license = "GPL-3.0-or-later"
-rust-version = "1.90"
+rust-version = "1.92"
 edition = "2024"
 
 [build-dependencies]
@@ -13,7 +13,7 @@ tauri-build = { version = "2", features = [] }
 gpapi = { path = "../router/crates/gpapi", features = ["clap", "webview-auth"] }
 common = { path = "../router/crates/common" }
 tauri = { version = "2", features = ["tray-icon"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 anyhow = "1.0"
 log = "0.4"
 clap = { version = "4", features = ["derive"] }
@@ -21,11 +21,26 @@ compile-time = "0.2"
 env_logger = "0.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-futures-util = "0.3"
-tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+# Only ever talks to 127.0.0.1, so it needs no TLS.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 tokio-util = "0.7"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-single-instance = "2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[profile.release]
+# The window waits on the network, not on the processor, so size wins.
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
 
 [features]
 default = ["tauri/custom-protocol"]

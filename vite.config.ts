@@ -1,9 +1,8 @@
 import react from "@vitejs/plugin-react";
 import { readFileSync } from "fs";
-import { resolve } from "path";
 import { defineConfig } from "vite";
 
-const appVersion = readFileSync(resolve(__dirname, "VERSION"), "utf-8").trim();
+const appVersion = readFileSync(new URL("./VERSION", import.meta.url), "utf-8").trim();
 
 export default defineConfig(async () => {
   return {
@@ -20,7 +19,7 @@ export default defineConfig(async () => {
     build: {
       rollupOptions: {
         input: {
-          main: resolve(__dirname, "index.html"),
+          main: "index.html",
         },
       },
     },

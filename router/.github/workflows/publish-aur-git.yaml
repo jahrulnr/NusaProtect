@@ -54,7 +54,6 @@ jobs:
             gettext \
             gmp \
             gnutls \
-            libappindicator-gtk3 \
             libp11-kit \
             libsecret \
             libtool \
@@ -63,7 +62,6 @@ jobs:
             make \
             namcap \
             nettle \
-            openssl \
             patch \
             pkgconf \
             librsvg \

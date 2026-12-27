@@ -1,10 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
-use gpapi::process::collection::CollectionControl;
+use gpapi::collection::CollectionControl;
 use gpapi::session::{
   GatewaySessionSummary, MaintenanceState, SessionEndReason,
-  non_tunnel::{SessionCallbacks, SessionExit, maintain_non_tunnel_sessions},
+  desktop::non_tunnel::{SessionCallbacks, SessionExit, maintain_non_tunnel_sessions},
 };
 use log::warn;
 use tokio::sync::{mpsc, watch};
@@ -66,10 +66,13 @@ pub(super) async fn run(
         md5: request.md5.clone(),
       };
       if !posture_enabled {
-        return gphip::generate_identity_report(&gphip::ReportInput {
-          profile: profile.clone(),
-          context,
-        })
+        return gphip::generate_identity_report(
+          &gphip::ReportInput {
+            profile: profile.clone(),
+            context,
+          },
+          control,
+        )
         .map_err(std::io::Error::other);
       }
       source.collect(
