@@ -201,6 +201,8 @@ button:disabled {
 }
 .field select {
   appearance: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding-right: 2rem;
   background: var(--surface)
     linear-gradient(45deg, transparent 50%, var(--muted) 50%) right 1.05rem center / 0.35rem 0.35rem no-repeat;

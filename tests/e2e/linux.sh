@@ -55,6 +55,14 @@ serve
 
 state() { ip -n np-client route; $client nft list ruleset; cat /etc/netns/np-client/resolv.conf; }
 state > "$work/before"
+restored() { # what has just ended
+  for _ in $(seq 50); do
+    state > "$work/after"
+    diff "$work/before" "$work/after" > "$work/difference.log" && return
+    sleep 0.2
+  done
+  fail "something was left behind after $1"
+}
 lookup() { $client dig +short +time=5 +tries=1 "$1" A | grep -v '^;' || true; }
 [ -z "$(lookup intranet.corp.test)" ] || fail "the work name resolves without the VPN"
 
@@ -92,8 +100,7 @@ ok "answers that need TCP arrive"
 grep -q '"event": "hip"' "$work/server.log" || fail "no device report"
 ok "the gateway got the device report"
 stop TERM
-state > "$work/after"
-diff "$work/before" "$work/after" || fail "something was left behind after disconnecting"
+restored "disconnecting"
 grep -q '"event": "logout"' "$work/server.log" || fail "no sign-out at the gateway"
 ok "disconnecting restores routes, DNS and firewall"
 
@@ -104,8 +111,7 @@ $client npclient disconnect >/dev/null 2>&1 || true
 start
 [ "$(lookup intranet.corp.test)" = 10.77.1.10 ] || fail "work name after a crash"
 stop TERM
-state > "$work/after"
-diff "$work/before" "$work/after" || fail "something was left behind after a crash"
+restored "a crash"
 ok "a crash is cleaned up by the next connection"
 
 kill "$server"
@@ -150,9 +156,7 @@ if [ "${1:-}" = --gui ]; then
   xdotool key Tab space
   for _ in $(seq 50); do grep -q '"logout"' "$work/server.log" && break; sleep 0.2; done
   shot app-4-disconnected
-  sleep 1
-  state > "$work/after"
-  diff "$work/before" "$work/after" || fail "the app left something behind"
+  restored "disconnecting in the app"
   ok "the app disconnects and restores the network"
 fi
 echo "all passed"

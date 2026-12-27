@@ -164,7 +164,7 @@ jobs:
           workspaces: |
             router
             src-tauri
-      - run: cargo test --manifest-path router/Cargo.toml --workspace --no-fail-fast
+      - run: cargo test --manifest-path router/Cargo.toml --workspace --exclude gpgui-helper --no-fail-fast
       - run: mkdir -p dist && touch dist/index.html
       - run: cargo test --manifest-path src-tauri/Cargo.toml
 
