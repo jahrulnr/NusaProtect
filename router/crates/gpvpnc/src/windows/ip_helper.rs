@@ -10,8 +10,8 @@ use std::{
   ptr,
 };
 use windows_sys::Win32::{
-  Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS},
-  NetworkManagement::IpHelper::*,
+  Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS},
+  NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
   Networking::WinSock::*,
 };
 
@@ -160,7 +160,7 @@ impl Installed {
       installed.add_route(route(*prefix, configuration.interface), false)?;
     }
     for server in &configuration.servers {
-      if *server == configuration.gateway {
+      if *server == configuration.gateway || server.is_loopback() {
         continue;
       }
       let prefix = IpNet::new(*server, if server.is_ipv4() { 32 } else { 128 }).map_err(io::Error::other)?;
@@ -314,4 +314,90 @@ fn remove_owned_route(row: &MIB_IPFORWARD_ROW2) -> io::Result<()> {
 }
 pub(super) fn recover_route(saved: &Route) -> io::Result<()> {
   remove_owned_route(&saved.row()?)
+}
+
+/// Host routes that split DNS adds while connected. They sit on the tunnel
+/// adapter, so Windows drops them with it if the service dies.
+pub(super) struct TunnelRoutes(pub u32);
+impl allowroute::engine::RouteCtl for TunnelRoutes {
+  fn add(&self, cidr: &str) -> io::Result<()> {
+    let prefix: IpNet = cidr.parse().map_err(io::Error::other)?;
+    match unsafe { CreateIpForwardEntry2(&route(prefix, self.0)) } {
+      ERROR_OBJECT_ALREADY_EXISTS => Ok(()),
+      status => check(status),
+    }
+  }
+  fn del(&self, cidr: &str) {
+    let Ok(prefix) = cidr.parse() else { return };
+    let status = unsafe { DeleteIpForwardEntry2(&route(prefix, self.0)) };
+    if status != 0 && status != ERROR_NOT_FOUND {
+      log::warn!(
+        "Could not remove the tunnel route for {cidr}: {}",
+        io::Error::from_raw_os_error(status as i32)
+      );
+    }
+  }
+}
+
+/// Resolvers of the other connected adapters, best interface first. One that is
+/// only reachable through the tunnel cannot answer for the normal network.
+pub(super) fn system_resolvers(tunnel: u32) -> Vec<IpAddr> {
+  let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+  let mut size = 16 * 1024u32;
+  // The records hold pointers, so the buffer needs pointer alignment.
+  let mut buffer: Vec<usize>;
+  loop {
+    buffer = vec![0; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+    let status = unsafe {
+      GetAdaptersAddresses(
+        AF_UNSPEC as u32,
+        flags,
+        ptr::null(),
+        buffer.as_mut_ptr().cast(),
+        &mut size,
+      )
+    };
+    match status {
+      0 => break,
+      ERROR_BUFFER_OVERFLOW if size < 4 * 1024 * 1024 => continue,
+      status => {
+        log::warn!(
+          "Could not read system DNS servers: {}",
+          io::Error::from_raw_os_error(status as i32)
+        );
+        return Vec::new();
+      }
+    }
+  }
+  let mut found: Vec<(u32, IpAddr)> = Vec::new();
+  let mut adapter = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+  while let Some(row) = unsafe { adapter.as_ref() } {
+    adapter = row.Next;
+    let index = unsafe { row.Anonymous1.Anonymous.IfIndex };
+    if index == tunnel || row.OperStatus != IfOperStatusUp || row.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+      continue;
+    }
+    let mut server = row.FirstDnsServerAddress;
+    while let Some(entry) = unsafe { server.as_ref() } {
+      server = entry.Next;
+      let Some(raw) = (unsafe { entry.Address.lpSockaddr.cast::<SOCKADDR_INET>().as_ref() }) else {
+        continue;
+      };
+      let Ok(ip) = address(raw) else { continue };
+      // fec0:: servers are Windows placeholders and never answer.
+      let placeholder = matches!(ip, IpAddr::V6(ip) if ip.segments()[0] & 0xffc0 == 0xfec0);
+      if !placeholder && !found.iter().any(|(_, known)| *known == ip) && !uses_interface(ip, tunnel) {
+        found.push((row.Ipv4Metric, ip));
+      }
+    }
+  }
+  found.sort_by_key(|(metric, _)| *metric);
+  found.into_iter().map(|(_, ip)| ip).collect()
+}
+fn uses_interface(destination: IpAddr, interface: u32) -> bool {
+  let destination = socket_address(destination);
+  let mut best = MIB_IPFORWARD_ROW2::default();
+  let mut source = SOCKADDR_INET::default();
+  let status = unsafe { GetBestRoute2(ptr::null(), 0, ptr::null(), &destination, 0, &mut best, &mut source) };
+  status == 0 && best.InterfaceIndex == interface
 }

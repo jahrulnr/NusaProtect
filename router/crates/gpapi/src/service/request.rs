@@ -56,11 +56,25 @@ impl LaunchGuiRequest {
   }
 }
 
+/// Which destinations use the tunnel where the service configures the network
+/// itself (Windows and macOS). The Linux vpnc-script reads its own settings.
+#[derive(Debug, Deserialize, Serialize, Type, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitTunnelArgs {
+  pub prefixes: Vec<String>,
+  /// Seconds before a route that came from a DNS answer is checked again.
+  #[serde(default)]
+  #[specta(type = Option<u32>)]
+  pub dns_route_ttl: Option<u64>,
+}
+
 #[derive(Deserialize, Serialize, Type, Clone)]
 pub struct ConnectArgs {
   #[serde(default)]
   packet_delivery: crate::script_tun::PacketDelivery,
   vpnc_script: Option<String>,
+  #[serde(default)]
+  split_tunnel: Option<SplitTunnelArgs>,
   host_identity: Option<HostIdentity>,
   ignore_tls_errors: bool,
 
@@ -100,6 +114,7 @@ impl ConnectArgs {
     Self {
       packet_delivery: Default::default(),
       vpnc_script: None,
+      split_tunnel: None,
       host_identity: None,
       ignore_tls_errors: false,
       user_agent: None,
@@ -135,6 +150,10 @@ impl ConnectArgs {
 
   pub fn vpnc_script(&self) -> Option<String> {
     self.vpnc_script.clone()
+  }
+
+  pub fn split_tunnel(&self) -> Option<&SplitTunnelArgs> {
+    self.split_tunnel.as_ref()
   }
 
   pub fn user_agent(&self) -> Option<String> {
@@ -234,6 +253,7 @@ impl fmt::Debug for ConnectArgs {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("ConnectArgs")
       .field("vpnc_script", &self.vpnc_script)
+      .field("split_tunnel", &self.split_tunnel)
       .field(
         "client_auth_path",
         &(self.certificate.is_some() || self.sslkey.is_some()),
@@ -302,6 +322,11 @@ impl ConnectRequest {
 
   pub fn with_vpnc_script<T: Into<Option<String>>>(mut self, vpnc_script: T) -> Self {
     self.args.vpnc_script = vpnc_script.into();
+    self
+  }
+
+  pub fn with_split_tunnel(mut self, split_tunnel: Option<SplitTunnelArgs>) -> Self {
+    self.args.split_tunnel = split_tunnel;
     self
   }
 

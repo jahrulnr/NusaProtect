@@ -1,5 +1,6 @@
-use std::ffi::OsStr;
+use std::{ffi::OsStr, sync::Mutex};
 
+use gpvpnc::{macos::NetworkConfigurator, split::SplitTunnel};
 use openconnect::{Vpn, VpnBuilder};
 
 use crate::connect::{ConnectArgs, ConnectHandler};
@@ -7,26 +8,30 @@ use crate::connect::{ConnectArgs, ConnectHandler};
 impl ConnectHandler<'_> {
   pub(in crate::connect) fn vpn_builder(&self, server: &str, cookie: &str) -> anyhow::Result<VpnBuilder> {
     let configured_script = std::env::var_os("GP_VPNC_SCRIPT");
-    Ok(configure_builder(
-      server,
-      cookie,
-      self.args,
-      configured_script.as_deref(),
-    ))
+    configure_builder(server, cookie, self.args, configured_script.as_deref())
   }
 }
 
-fn configure_builder(server: &str, cookie: &str, args: &ConnectArgs, configured_script: Option<&OsStr>) -> VpnBuilder {
+fn configure_builder(
+  server: &str,
+  cookie: &str,
+  args: &ConnectArgs,
+  configured_script: Option<&OsStr>,
+) -> anyhow::Result<VpnBuilder> {
   let builder = Vpn::builder(server, cookie)
     .script(args.script.clone())
     .script_tun(args.script_tun);
   let has_environment_script = configured_script.is_some_and(|value| !value.is_empty());
   if args.script.is_none() && !args.script_tun && !has_environment_script {
-    builder.network_configuration_handler(|configuration| {
-      gpvpnc::macos::configure_network(&configuration.reason, &configuration.environment)
-    })
+    let network = Mutex::new(NetworkConfigurator::new(SplitTunnel::from_env()?));
+    Ok(builder.network_configuration_handler(move |configuration| {
+      network
+        .lock()
+        .map_err(|_| std::io::Error::other("macOS network state is unavailable"))?
+        .configure(&configuration.reason, &configuration.environment)
+    }))
   } else {
-    builder
+    Ok(builder)
   }
 }
 
@@ -56,11 +61,13 @@ mod tests {
     for configured in [None, Some(OsStr::new(""))] {
       assert!(
         configure_builder("server", "cookie", &args(&[]), configured)
+          .unwrap()
           .build()
           .is_ok()
       );
       assert!(
         configure_builder("server", "cookie", &args(&[]), configured)
+          .unwrap()
           .script("/bin/sh".to_string())
           .script_tun(true)
           .build()
@@ -77,6 +84,7 @@ mod tests {
     ] {
       assert!(
         configure_builder("server", "cookie", &args(&options), None)
+          .unwrap()
           .build()
           .is_ok()
       );
@@ -85,7 +93,7 @@ mod tests {
 
   #[test]
   fn environment_override_does_not_install_default_callback() {
-    let builder = configure_builder("server", "cookie", &args(&[]), Some(OsStr::new("/bin/sh")));
+    let builder = configure_builder("server", "cookie", &args(&[]), Some(OsStr::new("/bin/sh"))).unwrap();
     // Converting the selected builder to an explicit packet script would fail
     // if the embedded configuration callback had replaced the environment override.
     assert!(builder.script("/bin/sh".to_string()).script_tun(true).build().is_ok());

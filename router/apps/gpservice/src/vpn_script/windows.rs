@@ -1,3 +1,4 @@
+use super::split::split_tunnel;
 use gpapi::service::request::ConnectArgs;
 use gpvpnc::windows::SystemTunnel;
 use openconnect::{Vpn, VpnBuilder};
@@ -12,7 +13,11 @@ pub(crate) fn builder(server: &str, cookie: &str, args: &ConnectArgs) -> anyhow:
     args.vpnc_script().is_none(),
     "Windows does not support custom VPN scripts"
   );
-  let network = Mutex::new(SystemTunnel::acquire()?.configurator()?);
+  let network = Mutex::new(
+    SystemTunnel::acquire()?
+      .configurator()?
+      .with_split_tunnel(split_tunnel(args)?),
+  );
   Ok(
     Vpn::builder(server, cookie).network_configuration_handler(move |configuration| {
       network

@@ -305,7 +305,11 @@ impl RequestDispatcher {
 
   #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
   async fn clear_dns(&self) -> ServiceResult {
-    ServiceResult::rejected(ServiceErrorCode::InvalidRequest, "DNS clearing is unavailable on this platform")
+    #[cfg(any(target_os = "macos", windows))]
+    if matches!(tokio::task::spawn_blocking(gpvpnc::split::clear).await, Ok(true)) {
+      return ServiceResult::Accepted;
+    }
+    ServiceResult::rejected(ServiceErrorCode::InvalidRequest, "No VPN routes from DNS are active")
   }
 
   fn validate_connect_request(&self, request: &gpapi::service::request::ConnectRequest) -> Result<(), &'static str> {
@@ -324,9 +328,12 @@ impl RequestDispatcher {
     if request.args().certificate().is_some() || request.args().sslkey().is_some() {
       return Err("Client identity must be provided as certificate data");
     }
+    #[cfg(any(target_os = "macos", windows))]
+    if crate::vpn_script::split_tunnel(request.args()).is_err() {
+      return Err("VPN prefixes must be CIDR ranges such as 10.0.0.0/8");
+    }
     Ok(())
   }
-
 }
 
 #[cfg(test)]

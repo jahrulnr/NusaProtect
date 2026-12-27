@@ -10,7 +10,11 @@ impl ConnectHandler<'_> {
     let tunnel = owner
       .as_ref()
       .ok_or_else(|| anyhow::anyhow!("System tunnel ownership is unavailable"))?;
-    let network = Mutex::new(tunnel.configurator()?);
+    let network = Mutex::new(
+      tunnel
+        .configurator()?
+        .with_split_tunnel(gpvpnc::split::SplitTunnel::from_env()?),
+    );
     Ok(
       Vpn::builder(server, cookie).network_configuration_handler(move |configuration| {
         network

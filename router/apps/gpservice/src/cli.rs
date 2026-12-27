@@ -68,6 +68,10 @@ struct Cli {
   #[cfg(target_os = "macos")]
   #[clap(long, conflicts_with = "dev_standalone")]
   macos_brokered: bool,
+  /// Run as a launchd daemon: stay available and admit the console user.
+  #[cfg(target_os = "macos")]
+  #[clap(long, requires = "macos_brokered")]
+  macos_daemon: bool,
   #[command(flatten)]
   verbose: InfoLevelVerbosity,
 }
@@ -89,6 +93,10 @@ impl Cli {
     let gui_restart_requested = Arc::new(AtomicBool::new(false));
     let registry = Arc::new(SessionRegistry::new(Uuid::new_v4()));
     let externally_brokered = self.externally_brokered();
+    #[cfg(target_os = "macos")]
+    if externally_brokered {
+      tokio::task::spawn_blocking(gpvpnc::macos::recover).await?;
+    }
     let desktop_uid = if self.desktop_credentials {
       anyhow::ensure!(
         nix::unistd::Uid::effective().is_root(),
@@ -140,7 +148,14 @@ impl Cli {
 
     #[cfg(target_os = "macos")]
     if externally_brokered {
-      let credential_server = crate::macos_broker::CredentialServer::new(Arc::clone(&registry));
+      let credential_server = crate::macos_broker::CredentialServer::new(
+        Arc::clone(&registry),
+        if self.macos_daemon {
+          crate::macos_broker::Access::ConsoleUser
+        } else {
+          crate::macos_broker::Access::RootBroker
+        },
+      );
       let credential_token = server_token.clone();
       let credential_shutdown = shutdown_tx.clone();
       tokio::spawn(async move {
@@ -150,13 +165,15 @@ impl Cli {
         }
       });
 
-      let idle_registry = Arc::clone(&registry);
-      let idle_shutdown = shutdown_tx.clone();
-      let idle_token = server_token.clone();
-      tokio::spawn(async move {
-        wait_for_brokered_idle(idle_vpn_state_rx, idle_registry, idle_token).await;
-        let _ = idle_shutdown.send(()).await;
-      });
+      if !self.macos_daemon {
+        let idle_registry = Arc::clone(&registry);
+        let idle_shutdown = shutdown_tx.clone();
+        let idle_token = server_token.clone();
+        tokio::spawn(async move {
+          wait_for_brokered_idle(idle_vpn_state_rx, idle_registry, idle_token).await;
+          let _ = idle_shutdown.send(()).await;
+        });
+      }
     }
 
     #[cfg(debug_assertions)]

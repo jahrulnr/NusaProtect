@@ -174,7 +174,10 @@ pub(super) fn install(webview: &WKWebView) -> anyhow::Result<()> {
       OBJC_ASSOCIATION_RETAIN_NONATOMIC,
     );
   }
-  let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("io.github.jahrulnr.nusaprotect.auth.toolbar"));
+  let toolbar = NSToolbar::initWithIdentifier(
+    NSToolbar::alloc(mtm),
+    &NSString::from_str("io.github.jahrulnr.nusaprotect.auth.toolbar"),
+  );
   toolbar.setAllowsUserCustomization(false);
   toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
   toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));

@@ -19,6 +19,11 @@ mod platform;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", test))]
 mod selection;
 
+#[cfg(any(target_os = "macos", windows))]
+mod split;
+
 pub(crate) use platform::builder;
 #[cfg(windows)]
 pub(crate) use platform::recover_network;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) use split::split_tunnel;

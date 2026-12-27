@@ -645,7 +645,7 @@ macos_dns_source_service() {
 }
 
 configure_macos_dns() {
-	local search_domains ipv4 default_route i network prefix
+	local search_domains server_port ipv4 default_route i network prefix
 	if [ -z "$INTERNAL_IP4_DNS" ]; then
 		remove_macos_dns
 		return $?
@@ -653,6 +653,10 @@ configure_macos_dns() {
 	search_domains=""
 	if [ -n "$CISCO_DEF_DOMAIN" ]; then
 		search_domains="d.add SearchDomains * $CISCO_DEF_DOMAIN"
+	fi
+	server_port=""
+	if [ -n "$NP_DNS_PORT" ]; then
+		server_port="d.add ServerPort # $NP_DNS_PORT"
 	fi
 	# Match do_connect: an include list can itself contain the default route.
 	default_route=1
@@ -692,6 +696,7 @@ d.add Router $INTERNAL_IP4_ADDRESS"
 		set State:/Network/Service/$TUNDEV/IPv4
 		d.init
 		d.add ServerAddresses * $INTERNAL_IP4_DNS
+		$server_port
 		$search_domains
 		d.add SearchOrder # 50000
 		set State:/Network/Service/$TUNDEV/DNS

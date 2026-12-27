@@ -13,7 +13,6 @@ mod desktop_child;
 #[cfg(unix)]
 mod desktop_session_env;
 #[cfg(unix)]
-
 pub use command_traits::CommandExt;
 
 pub mod auth_launcher;

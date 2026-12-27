@@ -16,3 +16,6 @@ switch ($request.operation) {
   }
   default { throw 'Invalid DNS policy operation' }
 }
+# An answer cached under the previous policy, "no such name" included, would
+# otherwise outlive the change.
+Clear-DnsClientCache

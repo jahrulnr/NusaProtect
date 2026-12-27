@@ -84,7 +84,7 @@ impl Configuration {
         continue;
       }
       let included = routes(&values, &format!("{prefix}_INC"), family)?;
-      if included.is_empty() {
+      if included.is_empty() && !values.contains_key(crate::split::MARKER) {
         // Preserve the physical default route, using the two more-specific halves.
         let defaults: &[&str] = if family == 4 {
           &["0.0.0.0/1", "128.0.0.0/1"]
@@ -105,9 +105,10 @@ impl Configuration {
       .collect::<io::Result<Vec<IpAddr>>>()?;
     let advertised_dns = !servers.is_empty();
     servers.retain(|server| {
-      addresses
-        .iter()
-        .any(|address| address.addr().is_ipv4() == server.is_ipv4())
+      server.is_loopback()
+        || addresses
+          .iter()
+          .any(|address| address.addr().is_ipv4() == server.is_ipv4())
     });
     if advertised_dns && servers.is_empty() {
       return Err(invalid("No VPN DNS server matches an assigned address family"));
@@ -233,6 +234,20 @@ mod tests {
       ["10.20.30.1"]
     );
     assert!(Configuration::parse(&environment(&[("INTERNAL_IP4_DNS", "fd00::1")])).is_err());
+  }
+
+  #[test]
+  fn split_tunnel_routes_only_what_it_was_given() {
+    let split = crate::split::SplitTunnel::new(&[], None).unwrap();
+    let proxy = "127.78.80.53:53".parse().unwrap();
+    let source = environment(&[("INTERNAL_IP4_DNS", "10.20.30.1"), ("INTERNAL_IP6_ADDRESS", "fd00::4")]);
+    let rewritten = crate::split::Plan::new(&source, &split, proxy).unwrap().environment;
+    let plan = Configuration::parse(&rewritten).unwrap();
+    assert_eq!(
+      plan.includes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+      ["10.20.30.1/32"]
+    );
+    assert_eq!(plan.servers, ["127.78.80.53".parse::<IpAddr>().unwrap()]);
   }
 
   #[test]

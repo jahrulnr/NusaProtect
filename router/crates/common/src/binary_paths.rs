@@ -6,13 +6,13 @@ use std::{
 #[cfg(target_os = "macos")]
 mod macos;
 
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+use crate::constants::GP_ALLOWROUTE_BINARY;
 #[cfg(all(
   not(debug_assertions),
   any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")
 ))]
 use crate::constants::GP_DOWNLOADED_GUI_BINARY;
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-use crate::constants::GP_ALLOWROUTE_BINARY;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 use crate::constants::GP_HIP_SCRIPT_INSTALLER_BINARY;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
@@ -24,7 +24,11 @@ pub fn gpclient() -> PathBuf {
 }
 
 pub fn gpservice() -> PathBuf {
-  resolve(&["NP_SERVICE_BINARY", "GP_SERVICE_BINARY"], "npservice", GP_SERVICE_BINARY)
+  resolve(
+    &["NP_SERVICE_BINARY", "GP_SERVICE_BINARY"],
+    "npservice",
+    GP_SERVICE_BINARY,
+  )
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
@@ -105,7 +109,10 @@ fn sibling_binary_for_executable(executable: &Path, binary_name: &str) -> Option
   if is_file(&binary) {
     return Some(binary);
   }
-  if matches!(binary_name, "np-vpnc-script-installer" | "np-hip-script-installer" | "allowroute") {
+  if matches!(
+    binary_name,
+    "np-vpnc-script-installer" | "np-hip-script-installer" | "allowroute"
+  ) {
     let binary = bin_dir.parent()?.join("libexec/npclient").join(binary_name);
     if is_file(&binary) {
       return Some(binary);
