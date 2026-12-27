@@ -48,10 +48,15 @@ address=$(ipconfig getifaddr "$(route -n get default | awk '/interface:/ { print
 echo "$address $host" | sudo tee -a /etc/hosts > /dev/null
 "$here/make-certificate.sh" "$work" "$host"
 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$work/ca.crt"
-python3 "$here/fake_gp_server.py" --listen "$address" --port 8443 --address "$host:8443" \
-  --certificate "$work/server.pem" --hip-file "$work/hip.xml" > "$work/server.log" 2>&1 &
-trap 'kill %1 2>/dev/null || true' EXIT
-until_true 10 "the test gateway" grep -q listening "$work/server.log"
+serve() {
+  : > "$work/server.log"
+  python3 "$here/fake_gp_server.py" --listen "$address" --port 8443 --address "$host:8443" \
+    --certificate "$work/server.pem" --hip-file "$work/hip.xml" "$@" > "$work/server.log" 2>&1 &
+  server=$!
+  until_true 10 "the test gateway" grep -q listening "$work/server.log"
+}
+trap 'kill "$server" 2>/dev/null || true' EXIT
+serve
 state > "$work/before"
 
 sudo installer -pkg "$package" -target / > "$work/installer.log"
@@ -124,6 +129,15 @@ if press 'keystroke "x"' 2> "$work/keys.log"; then
   until_true 20 "the service runs again" service_runs
   shot app-4-after-crash
   ok "a crash of the service restores routes and DNS"
+  # The new server knows nothing of the saved session, and wants a sign-in page.
+  kill "$server"
+  serve --saml
+  sleep 3
+  press 'key code 36'
+  until_true 40 "the company page was used" grep -q /company/done "$work/server.log"
+  tunnel_works
+  shot app-5-company-sign-in
+  ok "the app signs in on a page of the company"
 else
   echo "This Mac does not let scripts press keys, so the app was only started:"
   cat "$work/keys.log"

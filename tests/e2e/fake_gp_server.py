@@ -12,6 +12,7 @@ It speaks the parts of the protocol that OpenConnect documents and nothing
 more. Only the standard library is used. Never point a real client at it.
 """
 import argparse
+import base64
 import html
 import http.server
 import ipaddress
@@ -160,13 +161,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/ssl-vpn/hipreport.esp": self.hip_report,
             "/ssl-vpn/logout.esp": self.logout,
             "/ssl-tunnel-connect.sslvpn": self.tunnel,
+            "/company/sign-in": self.company_sign_in,
+            "/company/done": self.company_done,
         }.get(url.path)
         if method:
             method()
         else:
             self.send("not here", 404, "text/plain")
 
+    def company_sign_in(self):
+        # Moves on by itself: nobody is there to type.
+        self.send(
+            '<!doctype html><title>Company sign-in</title><meta http-equiv="refresh" content="2;url=/company/done">'
+            "<h1>Company sign-in</h1><p>Signing you in.</p>",
+            kind="text/html",
+        )
+
+    def company_done(self):
+        values = {"saml-auth-status": "1", "saml-username": USER, "prelogin-cookie": self.server.ticket}
+        comment = "".join(f"<{name}>{value}</{name}>" for name, value in values.items())
+        self.send(f"<!doctype html><p>Signed in.</p><!-- {comment} -->", kind="text/html", headers=values.items())
+
     def prelogin(self):
+        if self.server.saml:
+            address = base64.b64encode(f"https://{self.server.address}/company/sign-in".encode()).decode()
+            return self.send(
+                "<prelogin-response><status>Success</status><ccusername/><autosubmit>false</autosubmit><msg/><newmsg/>"
+                "<saml-auth-status>0</saml-auth-status><saml-auth-method>REDIRECT</saml-auth-method>"
+                f"<saml-request>{address}</saml-request><panos-version>1</panos-version><region>ID</region></prelogin-response>"
+            )
         self.send(
             "<prelogin-response><status>Success</status><ccusername/><autosubmit>false</autosubmit><msg/><newmsg/>"
             "<authentication-message>Test network sign-in</authentication-message>"
@@ -178,6 +201,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         fields, server = self.fields, self.server
         if fields.get("portal-userauthcookie") == server.cookie:
             return True
+        if server.saml:
+            return fields.get("prelogin-cookie") == server.ticket
         return fields.get("user") == USER and fields.get("passwd") == PASSWORD
 
     def portal(self):
@@ -308,6 +333,7 @@ def main():
     parser.add_argument("--certificate", required=True, help="PEM file with the certificate and its key")
     parser.add_argument("--gateways", nargs="+", default=["Test gateway"])
     parser.add_argument("--code", action="store_true", help="also ask for a one-time code")
+    parser.add_argument("--saml", action="store_true", help="sign in on a page of the company, not with a password")
     parser.add_argument("--impostor", help="certificate for every connection after sign-in, like an attacker's")
     parser.add_argument("--public-dns", metavar="ADDRESS", help="also be the everyday resolver at this address")
     parser.add_argument("--hip-file", help="where to keep the last device report")
@@ -321,7 +347,8 @@ def main():
         server.impostor.load_cert_chain(options.impostor)
     server.address, server.gateways, server.code = options.address, options.gateways, options.code
     server.hip_file, server.hip_seen = options.hip_file, False
-    server.cookie, server.session = secrets.token_hex(16), secrets.token_hex(16)
+    server.cookie, server.session, server.ticket = (secrets.token_hex(16) for _ in range(3))
+    server.saml = options.saml
     if options.public_dns:
         serve_public_dns(options.public_dns, server.log)
     server.log("listening", address=options.address)

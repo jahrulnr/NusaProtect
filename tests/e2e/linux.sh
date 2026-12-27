@@ -8,7 +8,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy  # not reachable from the namespace
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy SSL_CERT_FILE SSL_CERT_DIR # not for the namespace
 client="ip netns exec np-client $work/laptop"
 host=vpn.nusaprotect.test
 fail() { echo "FAILED: $*" >&2; tail -n 40 "$work"/*.log >&2 || true; exit 1; }
@@ -35,6 +35,7 @@ if [ -d /run/systemd/resolve ]; then
   mount --bind /etc/netns/np-client/resolv.conf /run/systemd/resolve/resolv.conf
   mount --bind /etc/netns/np-client/resolv.conf /run/systemd/resolve/stub-resolv.conf
 fi
+mount --bind "$(dirname "$0")/trust.crt" /etc/ssl/certs/ca-certificates.crt
 [ ! -d /run/dbus ] || mount -t tmpfs none /run/dbus
 exec "$@"
 END
@@ -55,7 +56,6 @@ echo "nameserver 192.0.2.1" > /etc/netns/np-client/resolv.conf
 
 "$here/make-certificate.sh" "$work" "$host"
 cat /etc/ssl/certs/ca-certificates.crt "$work/ca.crt" > "$work/trust.crt"
-export SSL_CERT_FILE="$work/trust.crt"
 mkdir "$work/impostor"
 "$here/make-certificate.sh" "$work/impostor" "$host"
 serve() {
@@ -144,11 +144,11 @@ if [ "${1:-}" = --gui ]; then
   shots=$3
   mkdir -p "$shots" "$work/bin" "$work/home"
   # Stands in for the password dialog of the desktop, which nobody can answer here.
-  printf '#!/bin/sh\nshift 2\nexec sudo -n env PKEXEC_UID=%s SSL_CERT_FILE=%s "$@"\n' "$(id -u "$user")" "$SSL_CERT_FILE" > "$work/bin/pkexec"
+  printf '#!/bin/sh\nshift 2\nexec sudo -n env PKEXEC_UID=%s "$@"\n' "$(id -u "$user")" > "$work/bin/pkexec"
   chmod 755 "$work" "$work/bin" "$work/bin/pkexec"
   chown "$user" "$work/home"
   $client sudo -u "$user" env -u XDG_RUNTIME_DIR DISPLAY="$DISPLAY" HOME="$work/home" PATH="$work/bin:$PATH" \
-    SSL_CERT_FILE="$SSL_CERT_FILE" XDG_CURRENT_DESKTOP=GNOME dbus-run-session -- npclient launch-gui > "$work/gui.log" 2>&1 &
+    XDG_CURRENT_DESKTOP=GNOME dbus-run-session -- npclient launch-gui > "$work/gui.log" 2>&1 &
   for _ in $(seq 100); do window=$(xdotool search --onlyvisible --name '^NusaProtect$' | tail -1) && [ -n "$window" ] && break; sleep 0.2; done
   [ -n "${window:-}" ] || fail "no window"
   shot() { sleep 1; import -window "$window" "$shots/$1.png"; }
@@ -173,5 +173,17 @@ if [ "${1:-}" = --gui ]; then
   shot app-4-disconnected
   restored "disconnecting in the app"
   ok "the app disconnects and restores the network"
+  # The new server knows nothing of the saved session, and wants a sign-in page.
+  kill "$server"
+  serve --saml
+  xdotool key Return
+  for _ in $(seq 100); do [ "$(lookup intranet.corp.test)" = 10.77.1.10 ] && break; sleep 0.2; done
+  shot app-5-company-sign-in
+  [ "$(lookup intranet.corp.test)" = 10.77.1.10 ] || fail "no connection after the company sign-in page"
+  grep -q '/company/done' "$work/server.log" || fail "the company page was not used"
+  ok "the app signs in on a page of the company"
+  xdotool key Tab space
+  for _ in $(seq 50); do grep -q '"logout"' "$work/server.log" && break; sleep 0.2; done
+  restored "disconnecting again"
 fi
 echo "all passed"

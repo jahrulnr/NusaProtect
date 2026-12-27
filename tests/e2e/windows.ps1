@@ -64,11 +64,11 @@ function App([string[]]$Arguments) {
   & node (Join-Path $PSScriptRoot 'webview.mjs') $DebugPort @Arguments
   if ($LASTEXITCODE -ne 0) { throw "The app did not follow: $Arguments" }
 }
-function Start-Gateway {
+function Start-Gateway([string[]]$Extra) {
   # Port 8443, because another program may own 443.
-  $script:server = Start-Process python -PassThru -NoNewWindow -RedirectStandardOutput $serverLog -RedirectStandardError (Join-Path $work 'server.err') -ArgumentList @(
+  $script:server = Start-Process python -PassThru -NoNewWindow -RedirectStandardOutput $serverLog -RedirectStandardError (Join-Path $work 'server.err') -ArgumentList (@(
     (Join-Path $PSScriptRoot 'fake_gp_server.py'), '--listen', $address, '--port', '8443', '--address', "${name}:8443",
-    '--certificate', (Join-Path $work 'server.pem'), '--hip-file', $hip)
+    '--certificate', (Join-Path $work 'server.pem'), '--hip-file', $hip) + $Extra)
   Wait-Until 'the test gateway starts' { (Test-Path $serverLog) -and (Get-Content $serverLog -Raw) -match 'listening' } 20
 }
 function Show-Logs {
@@ -166,6 +166,19 @@ try {
   App 'wait', 'Not connected'
   Assert-Clean 'disconnecting'
   Ok 'disconnecting restores routes and DNS'
+
+  # The new server knows nothing of the saved session, and wants a sign-in page.
+  Stop-Process -Id $server.Id -Force
+  $server.WaitForExit()
+  Start-Gateway '--saml'
+  App 'key', 'Enter'
+  App 'wait', 'Connected'
+  if ((Get-Content $serverLog -Raw) -notmatch '/company/done') { throw 'The company page was not used.' }
+  Ok 'the app signs in on a page of the company'
+  App 'key', 'Tab'
+  App 'key', 'Space'
+  App 'wait', 'Not connected'
+  Assert-Clean 'disconnecting again'
   Remove-ItemProperty $policy 'npgui.exe'
   $gui.Kill()
   $gui.WaitForExit()
