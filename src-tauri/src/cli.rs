@@ -91,6 +91,25 @@ fn configure_display(hidpi: bool) {
     }
 }
 
+/// Sends the standard error stream to a file. That also keeps what a panic and
+/// the sign-in window, which is a program of its own, have to say.
+#[cfg(any(windows, target_os = "macos"))]
+fn errors_to(file: std::fs::File) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
+        // SAFETY: the handle is valid and stays open, because nothing owns it now.
+        unsafe { SetStdHandle(STD_ERROR_HANDLE, file.into_raw_handle()) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: both descriptors are open.
+        unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) };
+    }
+}
+
 fn init_logger(cli: &Cli) {
     let mut builder = env_logger::builder();
     builder.filter_level(cli.verbose.log_level_filter());
@@ -104,7 +123,7 @@ fn init_logger(cli: &Cli) {
             // One run is enough to explain a problem and cannot fill the disk.
             .and_then(|()| std::fs::File::create(&path));
         if let Ok(file) = file {
-            builder.target(env_logger::Target::Pipe(Box::new(file)));
+            errors_to(file);
         }
     }
     builder.init();
