@@ -3,48 +3,15 @@ use std::{
   os::unix::fs::{MetadataExt, PermissionsExt},
   path::{Path, PathBuf},
   process::{Command, Output, Stdio},
-  time::{Duration, Instant},
 };
 
 use super::command_runner::run_controlled;
 
-/// Invocation control borrowed by collection; interruption must never be treated
-/// as an unavailable optional product.
-pub trait CollectionControl {
-  fn check(&self) -> io::Result<()>;
-}
-
-impl<F: Fn() -> io::Result<()>> CollectionControl for F {
-  fn check(&self) -> io::Result<()> {
-    self()
-  }
-}
-
-pub struct CollectionBudget {
-  deadline: Instant,
-}
-
-impl CollectionBudget {
-  pub fn new(timeout: Duration) -> Self {
-    Self {
-      deadline: Instant::now() + timeout,
-    }
-  }
-}
-
-impl CollectionControl for CollectionBudget {
-  fn check(&self) -> io::Result<()> {
-    if Instant::now() >= self.deadline {
-      Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "Device information collection timed out",
-      ))
-    } else {
-      Ok(())
-    }
-  }
-}
-
+#[cfg(test)]
+use crate::collection::CollectionBudget;
+use crate::collection::CollectionControl;
+#[cfg(test)]
+use std::time::{Duration, Instant};
 const COMMAND_OUTPUT_LIMIT: usize = 256 * 1024;
 const TOOL_DIRECTORIES: &[&str] = &[
   "/usr/bin",
@@ -160,7 +127,9 @@ pub fn command_path(require_root: bool) -> io::Result<std::ffi::OsString> {
   std::env::join_paths(directories).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
-fn root_owned_path(path: &Path) -> bool {
+/// Whether `path` and every ancestor are root-owned, not symlinks, and not
+/// group/world-writable (unless a root-owned sticky ancestor protects them).
+pub fn root_owned_path(path: &Path) -> bool {
   path.ancestors().all(|part| {
     fs::symlink_metadata(part).is_ok_and(|metadata| {
       let mode = metadata.permissions().mode();

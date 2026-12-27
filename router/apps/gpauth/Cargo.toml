@@ -21,10 +21,7 @@ clap.workspace = true
 log.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
-tempfile.workspace = true
 compile-time.workspace = true
-
-home = "0.5.12"
 
 # webview auth dependencies
 tauri = { workspace = true, optional = true }
@@ -33,3 +30,6 @@ tauri = { workspace = true, optional = true }
 default = ["webview-auth"]
 webview-auth = ["auth/webview-auth", "dep:tauri", "dep:tauri-build"]
 release-devtools = ["auth/release-devtools"]
+
+[dev-dependencies]
+tempfile.workspace = true

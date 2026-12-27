@@ -21,17 +21,26 @@ const EXTEND_SESSION_COMMENT: &str = "User extends the login lifetime";
 pub struct SessionExtensionAuth {
   credential: Credential,
   client: GatewayLoginClient,
+  binding: Option<crate::session::desktop::network::GatewayBinding>,
 }
 
 impl SessionExtensionAuth {
   pub fn new(credential: Credential, client: GatewayLoginClient) -> Self {
-    Self { credential, client }
+    Self {
+      credential,
+      client,
+      binding: None,
+    }
+  }
+  pub fn with_binding(mut self, binding: Option<crate::session::desktop::network::GatewayBinding>) -> Self {
+    self.binding = binding;
+    self
   }
   pub fn client_identity(&self) -> Option<&crate::utils::request::ClientIdentity> {
     self.client.client_identity()
   }
-  pub fn binding(&self) -> Option<&crate::session::network::GatewayBinding> {
-    self.client.binding()
+  pub fn binding(&self) -> Option<&crate::session::desktop::network::GatewayBinding> {
+    self.binding.as_ref()
   }
 }
 
@@ -102,7 +111,7 @@ pub async fn extend_session(ctx: &SessionContext) -> anyhow::Result<()> {
   let response = client.post(&url).form(&form).send().await?;
   let response = parse_gp_response(response).await?;
   let root = Element::parse(response.as_bytes())?;
-  let status = parse_extend_session_status(&root, &response)?;
+  let status = parse_extend_session_status(&root)?;
 
   info!("Extend-session gateway response status: {}", status);
 
@@ -142,11 +151,11 @@ fn build_extend_session_form(ctx: &SessionContext) -> anyhow::Result<HashMap<Str
   Ok(form)
 }
 
-fn parse_extend_session_status(root: &Element, response: &str) -> anyhow::Result<String> {
+fn parse_extend_session_status(root: &Element) -> anyhow::Result<String> {
   match root.attr("status") {
     Some(status) => Ok(status.to_string()),
     None => {
-      warn!("Malformed extend-session response body: {}", response.trim());
+      warn!("Extend-session response is missing status");
       bail!("Malformed extend session response")
     }
   }
@@ -170,14 +179,14 @@ mod tests {
 
   fn build_session_args() -> SessionRequestArgs {
     let profile = OsProfile::builder(ClientOs::Mac)
-      .host_identity(HostIdentity::new(
+      .host_identity(HostIdentity::from_parts(
         "test-mac".to_string(),
         "host-id".to_string(),
         "serial".to_string(),
         "aa:bb:cc:dd:ee:ff".to_string(),
       ))
       .client_version("6.3.1-12".to_string())
-      .build();
+      .build(crate::os_profile::test_snapshot());
     SessionRequestArgs::new("authcookie=AUTH&portal=vpn.example.com&user=alice&preferred-ip=10.0.0.10".to_string())
       .with_user_agent(profile.user_agent().to_string())
       .with_disable_ipv6(true)
@@ -222,10 +231,7 @@ mod tests {
   fn parses_extend_session_status_attribute() {
     let root = Element::parse(r#"<response status="success"></response>"#.as_bytes()).unwrap();
 
-    assert_eq!(
-      parse_extend_session_status(&root, r#"<response status="success"></response>"#).unwrap(),
-      "success"
-    );
+    assert_eq!(parse_extend_session_status(&root).unwrap(), "success");
   }
 
   #[test]
@@ -233,9 +239,7 @@ mod tests {
     let root = Element::parse("<response><result>ok</result></response>".as_bytes()).unwrap();
 
     assert_eq!(
-      parse_extend_session_status(&root, "<response><result>ok</result></response>")
-        .unwrap_err()
-        .to_string(),
+      parse_extend_session_status(&root).unwrap_err().to_string(),
       "Malformed extend session response"
     );
   }

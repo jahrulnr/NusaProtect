@@ -1,6 +1,21 @@
 name: Publish macOS assets
 
 on:
+  workflow_call:
+    inputs:
+      build_run_id:
+        required: true
+        type: string
+      release_tag:
+        required: true
+        type: string
+      expected_gui:
+        required: false
+        default: nsh
+        type: string
+    secrets:
+      GH_PAT:
+        required: false
   workflow_dispatch:
     inputs:
       build_run_id:
@@ -11,6 +26,13 @@ on:
         description: 'Existing public release tag (vX.Y.Z or snapshot)'
         required: true
         type: string
+
+      expected_gui:
+        description: 'Expected macOS shell in the selected build artifact'
+        required: true
+        default: nsh
+        type: choice
+        options: [tauri, nsh]
 
 concurrency:
   group: publish-macos-assets
@@ -66,10 +88,11 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           WORKFLOW_COMMIT: ${{ steps.build.outputs.workflow_commit }}
           ARTIFACT_NAME: ${{ steps.build.outputs.artifact }}
+          EXPECTED_GUI: ${{ inputs.expected_gui }}
         run: |
           set -euo pipefail
           metadata="$(python3 scripts/validate-macos-release.py release-assets \
-            --release-tag "$RELEASE_TAG" --workflow-commit "$WORKFLOW_COMMIT")"
+            --release-tag "$RELEASE_TAG" --workflow-commit "$WORKFLOW_COMMIT" --gui "$EXPECTED_GUI")"
           [[ "$ARTIFACT_NAME" == "macos-release-$(jq -r '.request_id' <<<"$metadata")" ]]
           {
             echo "gp_ref=$(jq -r '.gp_ref' <<<"$metadata")"

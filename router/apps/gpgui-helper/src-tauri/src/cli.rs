@@ -4,6 +4,7 @@ use std::{io::Read, sync::Arc};
 use anyhow::{Context, bail};
 use gpapi::{
   clap::InfoLevelVerbosity,
+  gui::{GuiTheme, GuiVariant, NATIVE_SHELL_SUPPORTED},
   service::transport::{MAX_CREDENTIAL_FRAME, SessionCredential},
   utils::env_utils,
 };
@@ -24,11 +25,20 @@ const VERSION: &str = concat!(
 #[derive(Parser)]
 #[command(version = VERSION)]
 struct Cli {
+  #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+  #[arg(long, hide = true, conflicts_with = "service_credential_on_stdin")]
+  xembed_tray: bool,
+
   #[arg(long, help = "Read the service credential from stdin")]
   service_credential_on_stdin: bool,
 
   #[arg(long, default_value = env!("CARGO_PKG_VERSION"), help = "The version of the GUI")]
   gui_version: String,
+  #[arg(long, value_enum, default_value_t = GuiVariant::Tauri)]
+  gui_variant: GuiVariant,
+
+  #[arg(long, value_enum, default_value = "system", help = "Window appearance")]
+  theme: GuiTheme,
 
   #[command(flatten)]
   verbose: InfoLevelVerbosity,
@@ -36,9 +46,23 @@ struct Cli {
 
 impl Cli {
   fn run(&self) -> anyhow::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    if self.xembed_tray {
+      return crate::xembed_tray::run();
+    }
     let credential = self.read_credential()?;
     let credential_lease = monitor_credential_lease().context("Failed to monitor service credential lifetime")?;
-    let app = App::new(Arc::new(credential), credential_lease, &self.gui_version);
+    anyhow::ensure!(
+      self.gui_variant != GuiVariant::Nsh || NATIVE_SHELL_SUPPORTED,
+      "Native Shell is unavailable for this platform"
+    );
+    let app = App::new(
+      Arc::new(credential),
+      credential_lease,
+      &self.gui_version,
+      self.gui_variant,
+      self.theme,
+    );
 
     env_utils::patch_gui_runtime_env(false);
 
@@ -109,6 +133,22 @@ mod tests {
   use std::io::Cursor;
 
   use super::*;
+
+  #[test]
+  fn theme_defaults_to_system_and_accepts_explicit_modes() {
+    assert_eq!(Cli::try_parse_from(["gpgui-helper"]).unwrap().theme, GuiTheme::System);
+    for (value, expected) in [
+      ("system", GuiTheme::System),
+      ("light", GuiTheme::Light),
+      ("dark", GuiTheme::Dark),
+    ] {
+      assert_eq!(
+        Cli::try_parse_from(["gpgui-helper", "--theme", value]).unwrap().theme,
+        expected
+      );
+    }
+    assert!(Cli::try_parse_from(["gpgui-helper", "--theme", "invalid"]).is_err());
+  }
 
   #[test]
   fn credential_lease_closes_at_eof() {

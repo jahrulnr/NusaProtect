@@ -1,12 +1,21 @@
 mod args;
 mod credential;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod flow_tests;
 mod gateway;
 mod internal;
+#[cfg(unix)]
+#[path = "internal_output/unix.rs"]
+mod internal_output;
+#[cfg(windows)]
+#[path = "internal_output/windows.rs"]
+mod internal_output;
+#[cfg(unix)]
+mod tunnel_output;
 mod vpn_script;
 
 use std::cell::RefCell;
+#[cfg(unix)]
 use std::sync::{
   Arc,
   atomic::{AtomicBool, Ordering},
@@ -19,8 +28,8 @@ use gpapi::{
   gateway::GatewaySelection,
   gp_params::GpParams,
   os_profile::OsProfile,
-  portal::{PreloginOptions, prelogin, retrieve_config},
-  session::GatewaySessions,
+  portal::{PreloginOptions, discovery::discover, prelogin},
+  session::desktop::GatewaySessions,
   utils::request::RequestIdentityError,
 };
 use inquire::{Password, PasswordDisplayMode, Select};
@@ -46,7 +55,9 @@ pub(crate) struct ConnectHandler<'a> {
   auth_attempt_fixture: RefCell<credential::AuthAttemptFixture>,
   auth_recovery: RefCell<gpapi::process::rendering_recovery::RecoveryState>,
   sessions: RefCell<GatewaySessions>,
+  #[cfg(unix)]
   pid_written: Arc<AtomicBool>,
+  #[cfg(unix)]
   background: Option<crate::background::BackgroundWorker>,
 }
 
@@ -72,11 +83,14 @@ impl<'a> ConnectHandler<'a> {
       auth_attempt_fixture: Default::default(),
       auth_recovery: RefCell::default(),
       sessions: RefCell::default(),
+      #[cfg(unix)]
       pid_written: Arc::default(),
+      #[cfg(unix)]
       background: None,
     }
   }
 
+  #[cfg(unix)]
   pub(crate) fn with_background(mut self, background: Option<crate::background::BackgroundWorker>) -> Self {
     self.background = background;
     self
@@ -134,6 +148,7 @@ impl<'a> ConnectHandler<'a> {
     } else {
       sessions.logout().await;
     }
+    #[cfg(unix)]
     if self.pid_written.load(Ordering::SeqCst) {
       if let Err(error) = std::fs::remove_file(self.shared_args.lock_file) {
         warn!("Failed to remove PID file: {error}");
@@ -185,11 +200,13 @@ impl<'a> ConnectHandler<'a> {
 
       match identity_error {
         RequestIdentityError::UnsupportedEncryption
-        | RequestIdentityError::LegacyKeyConversion(_)
         | RequestIdentityError::UnsupportedKeyFormat
+        | RequestIdentityError::UnsupportedKeyAlgorithm(_)
+        | RequestIdentityError::KeyMismatch
         | RequestIdentityError::InvalidKey
         | RequestIdentityError::InvalidCertificate
         | RequestIdentityError::IncompletePkcs12
+        | RequestIdentityError::AmbiguousPkcs12
         | RequestIdentityError::InvalidPkcs12(_) => return Err(err),
         RequestIdentityError::NoKey => {
           let format = self.shared_args.log_format;
@@ -206,8 +223,12 @@ impl<'a> ConnectHandler<'a> {
           return Ok(());
         }
         RequestIdentityError::NoPassphrase(cert_type) | RequestIdentityError::DecryptError(cert_type) => {
-          let message = format!("Enter the {} passphrase:", cert_type);
-          let password = Password::new(&message)
+          let message = if *cert_type == "PKCS#12" {
+            "Enter the certificate file password:"
+          } else {
+            "Enter the private key password:"
+          };
+          let password = Password::new(message)
             .without_confirmation()
             .with_display_mode(PasswordDisplayMode::Masked)
             .prompt()?;
@@ -282,10 +303,15 @@ impl<'a> ConnectHandler<'a> {
 
     let cached = self.cached_portal_credential(portal);
     let cached_config = match cached {
-      Some(cred) => match retrieve_config(portal, &cred, &gp_params, &self.cancellation).await {
+      Some(cred) => match discover(portal, &cred, &gp_params, &self.cancellation).await {
         Ok(config) => Some((cred, config)),
         Err(error) => {
           self.check_cancelled()?;
+          // A failed request does not establish that the cookie was rejected.
+          if gateway::is_network_error(&error) {
+            warn!("Cached portal authentication request failed: {error}");
+            return Err(error);
+          }
           warn!("Cached portal authentication failed: {error}");
           self.clear_cookie_cache();
           None
@@ -301,7 +327,7 @@ impl<'a> ConnectHandler<'a> {
           .await?;
         prelogin = replacement;
         self.check_cancelled()?;
-        let config = retrieve_config(portal, &cred, &gp_params, &self.cancellation).await?;
+        let config = discover(portal, &cred, &gp_params, &self.cancellation).await?;
         (cred, config)
       }
     };

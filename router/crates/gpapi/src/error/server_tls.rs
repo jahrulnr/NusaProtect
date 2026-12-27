@@ -4,13 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use super::PortalError;
 
-#[cfg(target_os = "macos")]
-#[path = "server_tls/macos.rs"]
-mod backend;
-#[cfg(not(target_os = "macos"))]
-#[path = "server_tls/openssl.rs"]
-mod backend;
-
 /// A VPN HTTP TLS failure. The server identifies the configured VPN origin,
 /// not necessarily the peer that failed after an HTTP redirect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,16 +18,27 @@ pub struct ServerTlsError {
 pub enum ServerTlsErrorKind {
   Certificate,
   ClientCertificateRequired,
-  LegacyRenegotiation,
   Other,
 }
 
 impl ServerTlsError {
-  pub(crate) fn from_request(server: &url::Url, error: &(dyn Error + 'static)) -> Option<Self> {
-    Some(Self {
+  pub(crate) fn from_request(
+    server: &url::Url,
+    error: &(dyn Error + 'static),
+    has_client_identity: bool,
+  ) -> Option<anyhow::Error> {
+    let kind = classify_with_identity(error, has_client_identity)?;
+    let error = anyhow::Error::new(Self {
       server: server.origin().ascii_serialization(),
-      kind: classify(error)?,
-    })
+      kind,
+    });
+    if has_client_identity && kind == ServerTlsErrorKind::ClientCertificateRequired {
+      Some(error.context(
+        "The VPN server could not use the configured client certificate. Check it with your VPN administrator",
+      ))
+    } else {
+      Some(error)
+    }
   }
 }
 
@@ -43,7 +47,6 @@ impl fmt::Display for ServerTlsError {
     let message = match self.kind {
       ServerTlsErrorKind::Certificate => "The server's certificate could not be verified",
       ServerTlsErrorKind::ClientCertificateRequired => "The server requires a client certificate",
-      ServerTlsErrorKind::LegacyRenegotiation => "The server requires unsafe legacy TLS renegotiation",
       ServerTlsErrorKind::Other => "A secure connection to the server could not be established",
     };
     write!(f, "{message}: {}", self.server)
@@ -69,128 +72,44 @@ impl ServerTlsErrorKind {
 }
 
 pub(super) fn classify(error: &(dyn Error + 'static)) -> Option<ServerTlsErrorKind> {
+  classify_with_identity(error, false)
+}
+
+fn classify_with_identity(error: &(dyn Error + 'static), has_client_identity: bool) -> Option<ServerTlsErrorKind> {
   let mut source = Some(error);
-  let mut fallback = None;
   while let Some(error) = source {
     if let Some(tls) = error.downcast_ref::<ServerTlsError>() {
       return Some(tls.kind);
     }
-    if let Some(kind) = backend::classify(error) {
-      return Some(kind);
-    }
-    if let Some(tls) = error.downcast_ref::<native_tls::Error>() {
-      let kind = classify_native(tls);
-      if kind != ServerTlsErrorKind::Other {
-        return Some(kind);
-      }
-      fallback = Some(kind);
+    if let Some(tls) = error.downcast_ref::<rustls::Error>() {
+      return Some(match tls {
+        rustls::Error::InvalidCertificate(_) => ServerTlsErrorKind::Certificate,
+        rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRequired) => {
+          ServerTlsErrorKind::ClientCertificateRequired
+        }
+        rustls::Error::AlertReceived(
+          rustls::AlertDescription::BadCertificate
+          | rustls::AlertDescription::UnsupportedCertificate
+          | rustls::AlertDescription::CertificateRevoked
+          | rustls::AlertDescription::CertificateExpired
+          | rustls::AlertDescription::CertificateUnknown
+          | rustls::AlertDescription::UnknownCA,
+        ) if has_client_identity => ServerTlsErrorKind::ClientCertificateRequired,
+        _ => ServerTlsErrorKind::Other,
+      });
     }
     source = error
       .downcast_ref::<std::io::Error>()
       .and_then(|error| error.get_ref().map(|inner| inner as &(dyn Error + 'static)))
       .or_else(|| error.source());
   }
-  fallback
-}
-
-fn classify_native(error: &native_tls::Error) -> ServerTlsErrorKind {
-  // native-tls hides some backend reason codes and verification results. Keep
-  // backend text matching here, scoped to a confirmed native TLS error.
-  let detail = format!("{error:?}").to_ascii_lowercase();
-  classify_native_detail(&detail)
-}
-
-fn classify_native_detail(detail: &str) -> ServerTlsErrorKind {
-  // native-tls forwards Security.framework's Debug representation, but hides
-  // its OSStatus from the public error chain. Prefer that status to localized
-  // text, including for peer alerts that can mention a rejected client cert.
-  if let Some(code) = detail
-    .strip_prefix("error { code: ")
-    .and_then(|detail| detail.split_once(','))
-    .and_then(|(code, _)| code.parse::<i32>().ok())
-  {
-    return classify_macos_status(code);
-  }
-  if detail.contains("unsafe legacy renegotiation") {
-    return ServerTlsErrorKind::LegacyRenegotiation;
-  }
-  if detail.contains("alert certificate required") {
-    return ServerTlsErrorKind::ClientCertificateRequired;
-  }
-  let certificate = [
-    "certificate verify failed",
-    "certificate verification failed",
-    "certificate was not trusted",
-    "certificate is not trusted",
-    "self signed certificate",
-    "hostname mismatch",
-    "certificate has expired",
-    "certificate is not yet valid",
-    "certificate has been revoked",
-  ]
-  .iter()
-  .any(|reason| detail.contains(reason));
-  if certificate {
-    ServerTlsErrorKind::Certificate
-  } else {
-    ServerTlsErrorKind::Other
-  }
-}
-
-fn classify_macos_status(code: i32) -> ServerTlsErrorKind {
-  if code == -9863 {
-    return ServerTlsErrorKind::ClientCertificateRequired;
-  }
-  // Local server-certificate validation failures from Security/SecBase.h.
-  // Peer alerts (errSSLPeer*) reject our client certificate; protocol/cipher,
-  // keychain, and internal errors also cannot be fixed by skipping server trust.
-  let certificate = matches!(
-    code,
-    -9807  // errSSLXCertChainInvalid
-      | -9812 // errSSLUnknownRootCert
-      | -9813 // errSSLNoRootCert
-      | -9814 // errSSLCertExpired
-      | -9815 // errSSLCertNotYetValid
-      | -9843 // errSSLHostNameMismatch
-      | -9884 // errSSLATSLeafCertificateHashAlgorithmViolation
-      | -9885 // errSSLATSCertificateHashAlgorithmViolation
-      | -9886 // errSSLATSCertificateTrustViolation
-      | -67602 // errSecHostNameMismatch
-      | -67603 // errSecUnknownCriticalExtensionFlag
-      | -67604 // errSecNoBasicConstraints
-      | -67605 // errSecNoBasicConstraintsCA
-      | -67606 // errSecInvalidAuthorityKeyID
-      | -67607 // errSecInvalidSubjectKeyID
-      | -67608 // errSecInvalidKeyUsageForPolicy
-      | -67609 // errSecInvalidExtendedKeyUsage
-      | -67610 // errSecInvalidIDLinkage
-      | -67611 // errSecPathLengthConstraintExceeded
-      | -67612 // errSecInvalidRoot
-      | -67629 // errSecSSLBadExtendedKeyUsage
-      | -67654 // errSecTrustSettingDeny
-      | -67818 // errSecCertificateExpired
-      | -67819 // errSecCertificateNotValidYet
-      | -67820 // errSecCertificateRevoked
-      | -67821 // errSecCertificateSuspended
-      | -67826 // errSecInvalidCertAuthority
-      | -67843 // errSecNotTrusted
-      | -67899 // errSecCertificatePolicyNotAllowed
-      | -67900 // errSecCertificateNameNotAllowed
-      | -67901 // errSecCertificateValidityPeriodTooLong
-      | -67902 // errSecCertificateIsCA
-      | -67903 // errSecCertificateDuplicateExtension
-      | -67904 // errSecMissingQualifiedCertStatement
-  );
-  if certificate {
-    ServerTlsErrorKind::Certificate
-  } else {
-    ServerTlsErrorKind::Other
-  }
+  None
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[cfg(feature = "openssl-tests")]
   use openssl::{
     asn1::Asn1Time,
     hash::MessageDigest,
@@ -207,45 +126,67 @@ mod tests {
   };
 
   #[test]
-  fn explicit_client_certificate_requirement_has_a_distinct_kind() {
-    let kind = classify_native_detail("error { code: -9863, message: \"localized message\" }");
-    assert_eq!(serde_json::to_value(kind).unwrap(), "clientCertificateRequired");
+  fn typed_tls_causes_distinguish_local_trust_from_peer_alerts() {
+    for reason in [
+      rustls::CertificateError::Expired,
+      rustls::CertificateError::UnknownIssuer,
+    ] {
+      let error = std::io::Error::other(std::io::Error::other(rustls::Error::InvalidCertificate(reason)));
+      assert_eq!(classify(&error), Some(ServerTlsErrorKind::Certificate));
+    }
+    for alert in [
+      rustls::AlertDescription::UnknownCA,
+      rustls::AlertDescription::BadCertificate,
+    ] {
+      assert_eq!(
+        classify(&rustls::Error::AlertReceived(alert)),
+        Some(ServerTlsErrorKind::Other)
+      );
+    }
+    let required = rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRequired);
+    assert_eq!(classify(&required), Some(ServerTlsErrorKind::ClientCertificateRequired));
+    assert_eq!(classify(&std::io::Error::other("certificate verify failed")), None);
+  }
+
+  #[test]
+  fn configured_identity_peer_errors_have_actionable_copy_without_becoming_server_trust_failures() {
+    let server = url::Url::parse("https://vpn.example.com/private/login").unwrap();
+    for alert in [
+      rustls::AlertDescription::CertificateRequired,
+      rustls::AlertDescription::BadCertificate,
+      rustls::AlertDescription::UnknownCA,
+    ] {
+      let error = rustls::Error::AlertReceived(alert);
+      let configured = ServerTlsError::from_request(&server, &error, true).unwrap();
+      assert_eq!(
+        ServerTlsErrorKind::from_error(&configured),
+        Some(ServerTlsErrorKind::ClientCertificateRequired)
+      );
+      let message = configured.to_string();
+      assert!(
+        message.contains("configured client certificate") && message.contains("VPN administrator"),
+        "{message}"
+      );
+      assert!(
+        !message.contains("password") && !message.contains("passphrase"),
+        "{message}"
+      );
+      assert!(!message.contains("/private/login"));
+    }
+    let trust_error = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+    let classified = ServerTlsError::from_request(&server, &trust_error, true).unwrap();
     assert_eq!(
-      classify_native_detail("error { code: -9842, message: \"client cert requested\" }"),
-      ServerTlsErrorKind::Other
+      ServerTlsErrorKind::from_error(&classified),
+      Some(ServerTlsErrorKind::Certificate)
     );
   }
 
-  #[test]
-  fn macos_certificate_statuses_do_not_depend_on_the_error_message() {
-    for code in [-67818, -67819, -67820, -67843, -67602, -67629, -67899, -67901] {
-      let detail = format!("error {{ code: {code}, message: \"localized message\" }}");
-      assert_eq!(
-        classify_native_detail(&detail),
-        ServerTlsErrorKind::Certificate,
-        "{code}"
-      );
-    }
-  }
-
-  #[test]
-  fn macos_peer_alerts_and_handshake_errors_are_not_certificate_validation_failures() {
-    for (code, message) in [
-      (-9800, "SSL protocol error"),
-      (-9801, "Cipher Suite negotiation failure"),
-      (-9828, "peer certificate has expired"),
-      (-9831, "unknown certificate authority"),
-      (-9850, "weak ephemeral DH key"),
-    ] {
-      let detail = format!("error {{ code: {code}, message: \"{message}\" }}").to_ascii_lowercase();
-      assert_eq!(classify_native_detail(&detail), ServerTlsErrorKind::Other, "{code}");
-    }
-  }
-
+  #[cfg(feature = "openssl-tests")]
   fn server(tls: bool) -> (String, thread::JoinHandle<()>) {
     server_with_client_auth(tls, SslVerifyMode::NONE)
   }
 
+  #[cfg(feature = "openssl-tests")]
   fn server_with_client_auth(tls: bool, verify: SslVerifyMode) -> (String, thread::JoinHandle<()>) {
     let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
     let mut name = X509NameBuilder::new().unwrap();
@@ -295,6 +236,7 @@ mod tests {
     (address, worker)
   }
 
+  #[cfg(feature = "openssl-tests")]
   #[tokio::test]
   async fn prelogin_returns_typed_certificate_failure_with_only_the_server_origin() {
     use crate::{
@@ -303,7 +245,7 @@ mod tests {
       portal::{PreloginOptions, prelogin},
     };
     let (address, worker) = server(true);
-    let profile = OsProfile::builder(ClientOs::Linux).build();
+    let profile = OsProfile::builder(ClientOs::Linux).build(crate::os_profile::test_snapshot());
     let params = GpParams::builder(profile).build();
     let error = prelogin(&address, &params, PreloginOptions::default())
       .await
@@ -316,6 +258,7 @@ mod tests {
     assert_eq!(tls.server, address);
   }
 
+  #[cfg(feature = "openssl-tests")]
   #[tokio::test]
   async fn certificate_bypass_allows_prelogin() {
     use crate::{
@@ -324,7 +267,7 @@ mod tests {
       portal::{PreloginOptions, prelogin},
     };
     let (address, worker) = server(true);
-    let params = GpParams::builder(OsProfile::builder(ClientOs::Linux).build())
+    let params = GpParams::builder(OsProfile::builder(ClientOs::Linux).build(crate::os_profile::test_snapshot()))
       .ignore_tls_errors(true)
       .build();
     let result = prelogin(&address, &params, PreloginOptions::default()).await;
@@ -332,10 +275,11 @@ mod tests {
     assert!(matches!(result.unwrap(), crate::portal::Prelogin::Saml(_)));
   }
 
+  #[cfg(feature = "openssl-tests")]
   #[tokio::test]
   async fn incompatible_tls_is_not_a_certificate_error_even_with_bypass() {
     let (address, worker) = server(false);
-    let error = reqwest::Client::builder()
+    let error = crate::utils::request::client_builder()
       .no_proxy()
       .danger_accept_invalid_certs(true)
       .build()
@@ -345,8 +289,8 @@ mod tests {
       .await
       .unwrap_err();
     worker.join().unwrap();
-    let tls = ServerTlsError::from_request(&url::Url::parse(&address).unwrap(), &error).unwrap();
-    assert_eq!(tls.kind, ServerTlsErrorKind::Other);
+    let tls = ServerTlsError::from_request(&url::Url::parse(&address).unwrap(), &error, false).unwrap();
+    assert_eq!(ServerTlsErrorKind::from_error(&tls), Some(ServerTlsErrorKind::Other));
   }
 
   #[tokio::test]
@@ -354,7 +298,7 @@ mod tests {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("https://{}", listener.local_addr().unwrap());
     drop(listener);
-    let error = reqwest::Client::builder()
+    let error = crate::utils::request::client_builder()
       .no_proxy()
       .build()
       .unwrap()
@@ -365,17 +309,7 @@ mod tests {
     assert_eq!(classify(&error), None);
   }
 
-  #[cfg(target_os = "macos")]
-  #[test]
-  fn wrapped_macos_io_status_retains_the_client_certificate_requirement() {
-    let error = std::io::Error::other(std::io::Error::other(security_framework::base::Error::from(-9863)));
-    let server = url::Url::parse("https://vpn.example.com/login?token=secret").unwrap();
-    let tls = ServerTlsError::from_request(&server, &error).unwrap();
-    assert_eq!(tls.kind, ServerTlsErrorKind::ClientCertificateRequired);
-    assert_eq!(tls.server, "https://vpn.example.com");
-    assert_eq!(classify(&std::io::Error::other("alert certificate required")), None);
-  }
-
+  #[cfg(all(feature = "desktop", unix))]
   #[test]
   fn rendering_recovery_retains_client_certificate_requirement() {
     use crate::process::rendering_recovery::{RecoveryState, RenderingCrash};
@@ -402,6 +336,7 @@ mod tests {
     );
   }
 
+  #[cfg(feature = "openssl-tests")]
   #[tokio::test]
   async fn required_client_certificate_is_not_bypassed_by_ignoring_server_trust() {
     use crate::{
@@ -409,7 +344,7 @@ mod tests {
       os_profile::{ClientOs, OsProfile},
       portal::{PreloginOptions, prelogin},
     };
-    let params = GpParams::builder(OsProfile::builder(ClientOs::Linux).build())
+    let params = GpParams::builder(OsProfile::builder(ClientOs::Linux).build(crate::os_profile::test_snapshot()))
       .ignore_tls_errors(true)
       .build();
     let credential = crate::credential::PasswordCredential::new("alice", "password").into();
@@ -435,22 +370,48 @@ mod tests {
       worker.join().unwrap();
       let kind =
         ServerTlsErrorKind::from_error(&error).unwrap_or_else(|| panic!("{operation}: unclassified: {error:?}"));
-      // Secure Transport's TLS 1.2 handshake can return only a generic peer alert.
-      if cfg!(target_os = "macos") {
-        assert!(matches!(
-          kind,
-          ServerTlsErrorKind::ClientCertificateRequired | ServerTlsErrorKind::Other
-        ));
-      } else {
-        assert_eq!(
-          kind,
-          ServerTlsErrorKind::ClientCertificateRequired,
-          "{operation}: {error:?}"
-        );
-      }
+      assert_eq!(
+        kind,
+        ServerTlsErrorKind::ClientCertificateRequired,
+        "{operation}: {error:?}"
+      );
     }
   }
 
+  #[cfg(feature = "openssl-tests")]
+  #[tokio::test]
+  async fn prelogin_explains_peer_rejection_of_an_already_configured_identity() {
+    use crate::{
+      gp_params::GpParams,
+      os_profile::{ClientOs, OsProfile},
+      portal::{PreloginOptions, prelogin},
+      utils::request::ClientIdentity,
+    };
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/client-identity");
+    let identity = ClientIdentity::load(
+      fixtures.join("rsa-critical-extension.pem").to_str().unwrap(),
+      Some(fixtures.join("rsa-pkcs8.pem").to_str().unwrap()),
+      None,
+    )
+    .unwrap();
+    let params = GpParams::builder(OsProfile::builder(ClientOs::Linux).build(crate::os_profile::test_snapshot()))
+      .client_identity(Some(identity))
+      .ignore_tls_errors(true)
+      .build();
+    let (address, worker) = server_with_client_auth(true, SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+    let error = prelogin(&address, &params, PreloginOptions::default())
+      .await
+      .unwrap_err();
+    worker.join().unwrap();
+    assert_eq!(
+      ServerTlsErrorKind::from_error(&error),
+      Some(ServerTlsErrorKind::ClientCertificateRequired)
+    );
+    assert!(error.to_string().contains("configured client certificate"), "{error:#}");
+    assert!(!error.to_string().contains("passphrase"));
+  }
+
+  #[cfg(feature = "openssl-tests")]
   #[tokio::test]
   async fn prelogin_accepts_a_valid_identity_and_an_optional_certificate_request() {
     use crate::{
@@ -465,7 +426,8 @@ mod tests {
         SslVerifyMode::PEER
       };
       let (address, worker) = server_with_client_auth(true, verify);
-      let mut builder = GpParams::builder(OsProfile::builder(ClientOs::Linux).build());
+      let mut builder =
+        GpParams::builder(OsProfile::builder(ClientOs::Linux).build(crate::os_profile::test_snapshot()));
       builder.ignore_tls_errors(true);
       if required {
         builder
@@ -480,6 +442,79 @@ mod tests {
       worker.join().unwrap();
       assert!(matches!(result.unwrap(), crate::portal::Prelogin::Saml(_)));
     }
+  }
+
+  #[cfg(feature = "openssl-tests")]
+  #[tokio::test]
+  async fn imported_identity_formats_complete_mutual_tls_prelogin() {
+    use crate::{
+      gp_params::GpParams,
+      os_profile::{ClientOs, OsProfile},
+      portal::{PreloginOptions, prelogin},
+    };
+    let fixture = |name: &str| format!("{}/tests/files/client-identity/{name}", env!("CARGO_MANIFEST_DIR"));
+    for (certificate, key, password) in [
+      (
+        "rsa-cert.pem",
+        Some("rsa-traditional-aes256.pem"),
+        Some("fixture-password"),
+      ),
+      ("ec-cert.pem", Some("ec-traditional-des3.pem"), Some("fixture-password")),
+      ("rsa-cert.pem", Some("rsa-pbes1-3des.pem"), Some("fixture-password")),
+      ("rsa-cert.pem", Some("rsa-pbes2-scrypt.pem"), Some("fixture-password")),
+      ("ec-cert.pem", Some("ec-sec1.pem"), None),
+      ("modern.p12", None, Some("fixture-password")),
+      ("legacy-rc2.p12", None, Some("fixture-password")),
+      ("empty-password.p12", None, None),
+      ("no-bag-ids.p12", None, None),
+    ] {
+      let (address, worker) = server_with_client_auth(true, SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+      let mut builder =
+        GpParams::builder(OsProfile::builder(ClientOs::Linux).build(crate::os_profile::test_snapshot()));
+      builder
+        .ignore_tls_errors(true)
+        .certificate(Some(fixture(certificate)))
+        .sslkey(key.map(fixture))
+        .key_password(password.map(str::to_owned));
+      let mut params = builder.build();
+      params
+        .prepare_client_identity()
+        .unwrap_or_else(|error| panic!("{certificate}/{key:?}: {error:?}"));
+      let result = prelogin(&address, &params, PreloginOptions::default()).await;
+      worker.join().unwrap();
+      assert!(matches!(
+        result.unwrap_or_else(|error| panic!("{certificate}/{key:?}: {error:?}")),
+        crate::portal::Prelogin::Saml(_)
+      ));
+    }
+  }
+
+  /// Point at the GnuTLS fixture configured without RFC 5746, with a trusted test root.
+  #[tokio::test]
+  #[ignore = "requires GP_TLS_TEST_SERVER and GP_TLS_TEST_CA for the external GnuTLS fixture"]
+  async fn tls12_peer_without_renegotiation_extension_uses_default_policy() {
+    let server = std::env::var("GP_TLS_TEST_SERVER").unwrap();
+    let root = std::fs::read(std::env::var("GP_TLS_TEST_CA").unwrap()).unwrap();
+    let client = crate::utils::request::client_builder()
+      .no_proxy()
+      .add_root_certificate(reqwest::Certificate::from_pem(&root).unwrap())
+      .build()
+      .unwrap();
+    assert!(client.get(&server).send().await.unwrap().status().is_success());
+    let error = crate::utils::request::client_builder()
+      .no_proxy()
+      .build()
+      .unwrap()
+      .get(&server)
+      .send()
+      .await
+      .unwrap_err();
+    assert_eq!(
+      ServerTlsErrorKind::from_error(
+        &ServerTlsError::from_request(&url::Url::parse(&server).unwrap(), &error, false).unwrap()
+      ),
+      Some(ServerTlsErrorKind::Certificate)
+    );
   }
 
   #[tokio::test]
@@ -498,7 +533,7 @@ mod tests {
         )
         .unwrap();
       });
-      let response = reqwest::Client::builder()
+      let response = crate::utils::request::client_builder()
         .no_proxy()
         .build()
         .unwrap()

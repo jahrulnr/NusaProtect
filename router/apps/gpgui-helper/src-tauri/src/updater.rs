@@ -41,13 +41,18 @@ const GUI_LIBC_SUFFIX: &str = "-musl";
 #[cfg(not(target_env = "musl"))]
 const GUI_LIBC_SUFFIX: &str = "";
 
-fn gui_asset_name() -> Option<String> {
-  gui_asset_name_for(std::env::consts::OS, std::env::consts::ARCH, GUI_LIBC_SUFFIX)
+fn gui_asset_name(variant: gpapi::gui::GuiVariant) -> Option<String> {
+  gui_asset_name_for(variant, std::env::consts::OS, std::env::consts::ARCH, GUI_LIBC_SUFFIX)
 }
 
-fn gui_asset_name_for(os: &str, arch: &str, libc_suffix: &str) -> Option<String> {
+fn gui_asset_name_for(variant: gpapi::gui::GuiVariant, os: &str, arch: &str, libc_suffix: &str) -> Option<String> {
+  if os == "linux" && matches!(arch, "x86_64" | "aarch64") {
+    return Some(format!("{}_{arch}{libc_suffix}.bin.tar.xz", variant.binary_name()));
+  }
+  if variant == gpapi::gui::GuiVariant::Nsh {
+    return None;
+  }
   let name = match (os, arch) {
-    ("linux", "x86_64" | "aarch64") => format!("gpgui_{arch}{libc_suffix}.bin.tar.xz"),
     ("freebsd", "x86_64") => "gpgui_freebsd_amd64.bin.tar.xz".to_owned(),
     ("freebsd", "aarch64") => "gpgui_freebsd_arm64.bin.tar.xz".to_owned(),
     ("openbsd", "x86_64") => "gpgui_openbsd_amd64.bin.tar.xz".to_owned(),
@@ -97,10 +102,11 @@ impl Installer {
     Self { command_tx }
   }
 
-  async fn install(&self, path: &str, checksum: &str) -> anyhow::Result<()> {
+  async fn install(&self, path: &str, checksum: &str, variant: gpapi::gui::GuiVariant) -> anyhow::Result<()> {
     let request = UpdateGuiRequest {
       path: path.to_string(),
       checksum: checksum.to_string(),
+      variant,
     };
     let (reply, result) = oneshot::channel();
     self
@@ -363,6 +369,7 @@ async fn receive_binary(socket: &mut Socket) -> anyhow::Result<Vec<u8>> {
 
 pub struct GuiUpdater {
   version: String,
+  variant: gpapi::gui::GuiVariant,
   notifier: Arc<ProgressNotifier>,
   installer: Installer,
   in_progress: RwLock<bool>,
@@ -370,9 +377,15 @@ pub struct GuiUpdater {
 }
 
 impl GuiUpdater {
-  pub fn new(version: String, notifier: ProgressNotifier, installer: Installer) -> Self {
+  pub fn new(
+    version: String,
+    notifier: ProgressNotifier,
+    installer: Installer,
+    variant: gpapi::gui::GuiVariant,
+  ) -> Self {
     Self {
       version,
+      variant,
       notifier: Arc::new(notifier),
       installer,
       in_progress: Default::default(),
@@ -381,7 +394,7 @@ impl GuiUpdater {
   }
 
   pub async fn update(&self) {
-    let Some(asset_name) = gui_asset_name() else {
+    let Some(asset_name) = gui_asset_name(self.variant) else {
       info!("GUI updates are not supported on this platform.");
       return;
     };
@@ -438,7 +451,7 @@ impl GuiUpdater {
 
     info!("Checksum success");
 
-    if let Err(err) = self.installer.install(&file_path, &checksum).await {
+    if let Err(err) = self.installer.install(&file_path, &checksum, self.variant).await {
       warn!("Install error: {}", err);
       self.notify_error();
     } else {
@@ -488,13 +501,11 @@ impl GuiUpdater {
 
 #[cfg(test)]
 mod tests {
-  use gpapi::{
-    os_profile::HostIdentity,
-    service::{
-      transport::{ClientPrelude, NoiseResponder},
-      vpn_env::{HostInfo, VpnEnv},
-      vpn_state::VpnState,
-    },
+  use gpapi::gui::GuiVariant;
+  use gpapi::service::{
+    transport::{ClientPrelude, NoiseResponder},
+    vpn_env::{HostInfo, VpnEnv},
+    vpn_state::VpnState,
   };
   use tokio::net::TcpListener;
   use tokio_tungstenite::accept_async;
@@ -504,22 +515,37 @@ mod tests {
   #[test]
   fn selects_platform_specific_gui_assets() {
     assert_eq!(
-      gui_asset_name_for("linux", "x86_64", ""),
+      gui_asset_name_for(GuiVariant::Tauri, "linux", "x86_64", ""),
       Some("gpgui_x86_64.bin.tar.xz".to_owned())
     );
     assert_eq!(
-      gui_asset_name_for("linux", "aarch64", "-musl"),
+      gui_asset_name_for(GuiVariant::Tauri, "linux", "aarch64", "-musl"),
       Some("gpgui_aarch64-musl.bin.tar.xz".to_owned())
     );
     assert_eq!(
-      gui_asset_name_for("freebsd", "x86_64", ""),
+      gui_asset_name_for(GuiVariant::Tauri, "freebsd", "x86_64", ""),
       Some("gpgui_freebsd_amd64.bin.tar.xz".to_owned())
     );
     assert_eq!(
-      gui_asset_name_for("openbsd", "aarch64", ""),
+      gui_asset_name_for(GuiVariant::Tauri, "openbsd", "aarch64", ""),
       Some("gpgui_openbsd_arm64.bin.tar.xz".to_owned())
     );
-    assert_eq!(gui_asset_name_for("macos", "aarch64", ""), None);
+    assert_eq!(gui_asset_name_for(GuiVariant::Tauri, "macos", "aarch64", ""), None);
+  }
+
+  #[test]
+  fn nsh_assets_are_linux_only_and_use_the_nsh_binary_archive() {
+    assert_eq!(
+      gui_asset_name_for(GuiVariant::Nsh, "linux", "x86_64", ""),
+      Some("gpgui-nsh_x86_64.bin.tar.xz".into())
+    );
+    assert_eq!(
+      gui_asset_name_for(GuiVariant::Nsh, "linux", "aarch64", "-musl"),
+      Some("gpgui-nsh_aarch64-musl.bin.tar.xz".into())
+    );
+    for os in ["freebsd", "openbsd", "macos"] {
+      assert_eq!(gui_asset_name_for(GuiVariant::Nsh, os, "x86_64", ""), None);
+    }
   }
 
   #[tokio::test]
@@ -532,6 +558,7 @@ mod tests {
         request: UpdateGuiRequest {
           path: "/tmp/gpgui-update".to_owned(),
           checksum: "checksum".to_owned(),
+          variant: gpapi::gui::GuiVariant::Tauri,
         },
         reply: reply_tx,
       })
@@ -635,7 +662,7 @@ mod tests {
           vpnc_script: None,
           auth_executable: String::new(),
           host_info: HostInfo {
-            host_identity: HostIdentity::collect(),
+            host_identity: gpapi::os_profile::desktop::collect_identity(),
           },
         },
       };

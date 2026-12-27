@@ -5,8 +5,8 @@
     "beforeDevCommand": "",
     "beforeBuildCommand": ""
   },
-  "identifier": "com.yuezk.gpauth",
-  "productName": "GP Connect Login",
+  "identifier": "io.github.jahrulnr.nusaprotect.auth",
+  "productName": "NusaProtect Login",
   "app": {
     "withGlobalTauri": false,
     "security": {

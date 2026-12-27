@@ -11,7 +11,6 @@ Build-Depends: debhelper (>= 9),
   patch,
   pkg-config,
   make (>= 4),
-  libssl-dev,
   libxml2-dev,
   zlib1g-dev,
   liblz4-dev,
@@ -20,7 +19,6 @@ Build-Depends: debhelper (>= 9),
   nettle-dev,
   libgmp-dev,
   libsecret-1-0,
-  libayatana-appindicator3-1,
   gnome-keyring,
   libwebkit2gtk-4.1-dev,
   cargo-@RUST_VERSION@,
@@ -34,8 +32,8 @@ Depends:
   ${misc:Depends},
   ${shlibs:Depends},
   libsecret-1-0,
-  libayatana-appindicator3-1,
   gnome-keyring,
   xdg-utils,
-Description: A GUI client for GlobalProtect VPN
- A GUI client for GlobalProtect VPN, based on OpenConnect, supports the SSO authentication method.
+Description: Graphical client for GlobalProtect VPN
+ GP Connect uses OpenConnect to connect to GlobalProtect VPN servers.
+ It supports single sign-on (SSO).

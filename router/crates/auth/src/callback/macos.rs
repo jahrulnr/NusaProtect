@@ -7,8 +7,8 @@ use objc2_foundation::{NSBundle, NSDate, NSError, NSRunLoop, NSString, NSURL};
 
 const CALLBACK_SCHEME: &str = "globalprotectcallback";
 const CALLBACK_URL: &str = "globalprotectcallback:";
-const HANDLER_BUNDLE_ID: &str = "com.yuezk.gpauth";
-const LOGIN_APP_NAME: &str = "GP Connect Login.app";
+const HANDLER_BUNDLE_ID: &str = "io.github.jahrulnr.nusaprotect.auth";
+const LOGIN_APP_NAME: &str = "NusaProtect Login.app";
 
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
@@ -33,7 +33,7 @@ fn set_auth_callback_handler() -> anyhow::Result<()> {
 
   let app_path = app_paths
     .first()
-    .context("GP Connect Login.app is required for external-browser authentication; install GP Connect")?;
+    .context("NusaProtect Login.app is required for external-browser authentication; install NusaProtect")?;
   let app_url = file_url(app_path);
   register_app(&app_url)?;
   let (sender, receiver) = mpsc::channel();
@@ -78,7 +78,7 @@ fn register_app(app_url: &NSURL) -> anyhow::Result<()> {
   // has been launched. Register it explicitly before assigning its URL scheme.
   let status = unsafe { LSRegisterURL(app_url as *const NSURL as *const c_void, 1) };
   if status != 0 {
-    bail!("Failed to register GP Connect Login.app with LaunchServices (OSStatus {status})");
+    bail!("Failed to register NusaProtect Login.app with LaunchServices (OSStatus {status})");
   }
   Ok(())
 }
@@ -109,12 +109,12 @@ fn callback_app_paths() -> Vec<PathBuf> {
     let applications = PathBuf::from(user_dir).join("Applications");
     candidates.push(
       applications
-        .join("GP Connect.app/Contents/Helpers")
+        .join("NusaProtect.app/Contents/Helpers")
         .join(LOGIN_APP_NAME),
     );
   }
 
-  candidates.push(PathBuf::from("/Applications/GP Connect.app/Contents/Helpers").join(LOGIN_APP_NAME));
+  candidates.push(PathBuf::from("/Applications/NusaProtect.app/Contents/Helpers").join(LOGIN_APP_NAME));
 
   candidates
     .into_iter()

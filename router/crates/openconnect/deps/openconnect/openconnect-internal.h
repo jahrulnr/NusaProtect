@@ -22,6 +22,13 @@
 
 #define __OPENCONNECT_PRIVATE__
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#define OC_IOS TARGET_OS_IPHONE
+#else
+#define OC_IOS 0
+#endif
+
 /*
  * We need to include <winsock2.h> or <winsock.h> before openconnect.h.
  * Indeed openconnect.h is specifically intended not to be self-sufficient,
@@ -772,7 +779,7 @@ struct openconnect_info {
 
 	HANDLE tun_fh;
 	OVERLAPPED tun_rd_overlap, tun_wr_overlap;
-	int tun_idx, tun_rd_pending;
+	int tun_idx, tun_rd_pending, tun_is_pipe;
 #else
 	int tun_fd;
 #endif
@@ -1186,6 +1193,7 @@ static inline int set_sock_nonblock(int fd)
 static inline int set_fd_cloexec(int fd)
 {
 #ifdef _WIN32
+	(void)fd;
 	return 0; /* Windows has O_INHERIT but... */
 #else
 	int ret = fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
@@ -1538,6 +1546,7 @@ void esp_close(struct openconnect_info *vpninfo);
 void esp_shutdown(struct openconnect_info *vpninfo);
 int print_esp_keys(struct openconnect_info *vpninfo, const char *name, struct esp *esp);
 int openconnect_setup_esp_keys(struct openconnect_info *vpninfo, int new_keys);
+int esp_calculate_mtu(struct openconnect_info *vpninfo);
 int construct_esp_packet(struct openconnect_info *vpninfo, struct pkt *pkt, uint8_t next_hdr);
 
 /* {gnutls,openssl}-esp.c */
@@ -1565,6 +1574,7 @@ static inline int esp_wire_hdr_len(const struct openconnect_info *vpninfo)
 
 static inline int esp_gcm_auth_len(const struct openconnect_info *vpninfo)
 {
+	(void)vpninfo;
 	return 0;
 }
 
@@ -1582,6 +1592,7 @@ static inline int esp_gcm_cipher_key_len(const struct openconnect_info *vpninfo)
 
 static inline int esp_gpst_gcm_omits_next_hdr(const struct openconnect_info *vpninfo)
 {
+	(void)vpninfo;
 	return 0;
 }
 
@@ -1840,7 +1851,7 @@ static inline int certinfo_is_secondary(struct cert_info *certinfo)
    are a *precise* match for the right-hand side. */
 static inline int strprefix_match(const char *str, int len, const char *match)
 {
-	return len == strlen(match) && !strncasecmp(str, match, len);
+	return (size_t)len == strlen(match) && !strncasecmp(str, match, len);
 }
 
 #define STRDUP(res, arg) \

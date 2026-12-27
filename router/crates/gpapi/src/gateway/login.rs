@@ -17,12 +17,8 @@ use crate::{
   gateway::GatewayLoginContext,
   gp_params::GpParams,
   params::gateway_login::{self, GatewayLoginInput},
-  session::{
-    GatewayAuthentication,
-    network::GatewayBinding,
-    transport::{bound_client, gateway_origin},
-  },
-  utils::{normalize_server, parse_gp_response, remove_url_scheme, xml::ElementExt},
+  session::GatewayAuthentication,
+  utils::{normalize_server, parse_gp_response, redact::redact_uri, remove_url_scheme, xml::ElementExt},
 };
 
 pub enum GatewayLogin {
@@ -41,29 +37,12 @@ pub struct GatewayLoginClient {
   origin: reqwest::Url,
   client: Client,
   params: GpParams,
-  binding: Option<GatewayBinding>,
   login_endpoint: Option<SocketAddr>,
   login_url: Option<reqwest::Url>,
-  maintenance_client: Option<Client>,
+  peer_certificate: Option<Vec<u8>>,
 }
 
 impl GatewayLoginClient {
-  pub fn register_session(
-    &self,
-    gateway: crate::gateway::Gateway,
-    authentication: GatewayAuthentication,
-    sessions: &mut crate::session::GatewaySessions,
-  ) {
-    sessions.register(crate::session::GatewaySession {
-      gateway,
-      transport: self.authenticated_transport(authentication),
-      addresses: self
-        .binding
-        .as_ref()
-        .map(|binding| binding.addresses())
-        .unwrap_or_default(),
-    });
-  }
   pub fn new(gateway: &str, params: GpParams) -> anyhow::Result<Self> {
     let origin = reqwest::Url::parse(&normalize_server(gateway)?)?;
     let client = Client::try_from(&params)?;
@@ -71,78 +50,19 @@ impl GatewayLoginClient {
       origin,
       client,
       params,
-      binding: None,
       login_endpoint: None,
       login_url: None,
-      maintenance_client: None,
+      peer_certificate: None,
     })
   }
 
-  /// Only called after an authenticated non-tunnel response and registration in
-  /// the caller's cleanup ledger. Tunnel login never inspects physical routing.
-  pub async fn bind_non_tunnel(
-    &mut self,
-    disable_ipv6: bool,
-    detection: Option<&crate::session::network::InternalHostDetection>,
-    cancellation: &tokio_util::sync::CancellationToken,
-  ) -> anyhow::Result<()> {
-    let origin = gateway_origin(self.origin.as_str())?;
-    let response_url = self
-      .login_url
-      .as_ref()
-      .ok_or_else(|| anyhow::anyhow!("Authenticated response endpoint is unavailable"))?;
-    anyhow::ensure!(
-      response_url.origin() == origin.origin(),
-      "Redirected non-tunnel authentication is unsupported"
-    );
-    let endpoint = self
-      .login_endpoint
-      .ok_or_else(|| anyhow::anyhow!("Non-tunnel authentication has no direct peer address"))?;
-    let network = crate::session::network::PhysicalNetwork::capture_controlled(cancellation).await?;
-    let binding = network
-      .bind_authenticated_endpoint(origin.as_str(), endpoint, disable_ipv6, cancellation)
-      .await?;
-    network
-      .validate_internal_binding(&binding, detection, cancellation)
-      .await?;
-    let client = bound_client(origin.as_str(), &self.params, &binding)?;
-    self.binding = Some(binding);
-    self.maintenance_client = Some(client);
-    Ok(())
+  pub(crate) fn login_endpoint(&self) -> Option<SocketAddr> {
+    self.login_endpoint
+  }
+  pub(crate) fn params(&self) -> &GpParams {
+    &self.params
   }
 
-  pub fn update_registered_session(
-    &self,
-    gateway: &crate::gateway::Gateway,
-    authentication: &GatewayAuthentication,
-    sessions: &mut crate::session::GatewaySessions,
-  ) {
-    sessions.update(crate::session::GatewaySession {
-      gateway: gateway.clone(),
-      transport: self.authenticated_transport(authentication.clone()),
-      addresses: self
-        .binding
-        .as_ref()
-        .map(|binding| binding.addresses())
-        .unwrap_or_default(),
-    });
-  }
-
-  pub fn authenticated_transport(
-    &self,
-    authentication: GatewayAuthentication,
-  ) -> crate::session::transport::GatewayTransport {
-    crate::session::transport::GatewayTransport::from_authenticated_login(
-      self.maintenance_client.as_ref().unwrap_or(&self.client).clone(),
-      self.origin.clone(),
-      authentication,
-      self.params.os_profile().clone(),
-    )
-  }
-
-  pub fn binding(&self) -> Option<&GatewayBinding> {
-    self.binding.as_ref()
-  }
   pub fn client_identity(&self) -> Option<&crate::utils::request::ClientIdentity> {
     self.params.client_identity()
   }
@@ -151,6 +71,16 @@ impl GatewayLoginClient {
   }
   pub(crate) fn origin(&self) -> &reqwest::Url {
     &self.origin
+  }
+
+  /// DER certificate from the TLS connection that returned the login response.
+  /// Callers must retain normal certificate verification when using it as a pin.
+  pub fn authenticated_url(&self) -> Option<&reqwest::Url> {
+    self.login_url.as_ref()
+  }
+
+  pub fn peer_certificate(&self) -> Option<&[u8]> {
+    self.peer_certificate.as_deref()
   }
 
   pub fn respond_mfa(&mut self, input: &str, otp: &str) {
@@ -171,7 +101,7 @@ impl GatewayLoginClient {
       context
         .client_ip()
         .map(str::to_owned)
-        .or_else(|| detect_local_ipv4(context.host()))
+        .or_else(|| self.origin.host_str().and_then(detect_local_ipv4))
     });
     let request = receive_gateway_login(
       &self.origin,
@@ -190,6 +120,7 @@ impl GatewayLoginClient {
     // Once the full response is available, retain issued authentication or finish
     // cleanup-only logout before the caller observes cancellation.
     let response = parse_login_response(response, &self.client, &self.origin, &self.params).await?;
+    self.peer_certificate = response.peer_certificate;
     self.login_endpoint = response.endpoint;
     self.login_url = Some(response.url);
     Ok(response.login)
@@ -206,12 +137,14 @@ impl GatewayLoginClient {
 }
 
 struct LoginResponse {
+  peer_certificate: Option<Vec<u8>>,
   login: GatewayLogin,
   endpoint: Option<SocketAddr>,
   url: reqwest::Url,
 }
 
 struct ReceivedLogin {
+  peer_certificate: Option<Vec<u8>>,
   body: String,
   endpoint: Option<SocketAddr>,
   url: reqwest::Url,
@@ -248,29 +181,57 @@ async fn receive_gateway_login(
   log_gateway_login_context(context, client_ip, gp_params);
 
   let res = client
-    .post(login_url)
+    .post(&login_url)
     .form(&request_params.body)
     .send()
     .await
     .map_err(|e| {
       warn!("Network error: {:?}", e);
-      match crate::error::ServerTlsError::from_request(origin, &e) {
-        Some(tls) => anyhow::anyhow!(tls),
+      match crate::error::ServerTlsError::from_request(origin, &e, gp_params.has_client_identity()) {
+        Some(tls) => tls,
         None => anyhow::anyhow!(PortalError::NetworkError(e)),
       }
     })?;
 
+  let peer_certificate = res
+    .extensions()
+    .get::<reqwest::tls::TlsInfo>()
+    .and_then(|info| info.peer_certificate())
+    .map(<[u8]>::to_vec);
   let endpoint = res.remote_addr();
   let url = res.url().clone();
-  let res = parse_gp_response(res).await.map_err(|err| {
-    if let Some(tls) = crate::error::ServerTlsError::from_request(origin, &err) {
-      return anyhow::anyhow!(tls);
+  let http_version = res.version();
+  let content_type = res.headers().get(reqwest::header::CONTENT_TYPE).cloned();
+  let res = parse_gp_response(res).await.map_err(|mut err| {
+    // Redirect paths and query strings can contain authentication tokens. Log
+    // only the redacted origin and whether the response is from the login path.
+    warn!(
+      "Gateway login response failed: status={}, reason={}, http={:?}, origin={}, port={:?}, redirected={}, login_endpoint={}, content_type={:?}, client_certificate={}, ignore_tls_errors={}",
+      err.status,
+      err.reason,
+      http_version,
+      redact_uri(&url.origin().ascii_serialization()),
+      url.port_or_known_default(),
+      url.as_str() != login_url,
+      url.path() == "/ssl-vpn/login.esp",
+      content_type,
+      gp_params.has_client_identity(),
+      gp_params.ignore_tls_errors(),
+    );
+    if let Some(tls) = crate::error::ServerTlsError::from_request(origin, &err, gp_params.has_client_identity()) {
+      return tls;
     }
-    warn!("Gateway login response failed: {}", err.reason);
+    if let Some(error) = err.take_body_read_error() {
+      return PortalError::NetworkError(error).into();
+    }
+    if gp_params.os_profile().client_os() == crate::os_profile::ClientOs::Ios && err.is_authentication_rejection() {
+      return anyhow::anyhow!(crate::error::AuthenticationRejected);
+    }
     anyhow::anyhow!("Gateway login error: {}", err.reason)
   })?;
 
   Ok(ReceivedLogin {
+    peer_certificate,
     body: res,
     endpoint,
     url,
@@ -284,6 +245,7 @@ async fn parse_login_response(
   gp_params: &GpParams,
 ) -> anyhow::Result<LoginResponse> {
   let ReceivedLogin {
+    peer_certificate,
     body: res,
     endpoint,
     url,
@@ -302,6 +264,7 @@ async fn parse_login_response(
     };
 
     return Ok(LoginResponse {
+      peer_certificate,
       login: GatewayLogin::Mfa(message, input_str),
       endpoint,
       url,
@@ -335,6 +298,7 @@ async fn parse_login_response(
   };
   debug!("Gateway login succeeded, mode: {:?}", authentication.mode());
   Ok(LoginResponse {
+    peer_certificate,
     login: GatewayLogin::Authenticated(authentication),
     endpoint,
     url,
@@ -477,7 +441,90 @@ mod tests {
   }
 
   fn test_params() -> GpParams {
-    GpParams::builder(crate::os_profile::OsProfile::builder(crate::os_profile::ClientOs::Linux).build()).build()
+    GpParams::builder(
+      crate::os_profile::OsProfile::builder(crate::os_profile::ClientOs::Linux)
+        .build(crate::os_profile::test_snapshot()),
+    )
+    .build()
+  }
+
+  #[tokio::test]
+  async fn failed_login_logs_http_context_without_credentials_or_redirect_tokens() {
+    use std::cell::RefCell;
+
+    thread_local! {
+      static MESSAGES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    struct Logger;
+    impl log::Log for Logger {
+      fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+      }
+
+      fn log(&self, record: &log::Record<'_>) {
+        let message = record.args().to_string();
+        if message.starts_with("Gateway login response failed:") {
+          MESSAGES.with_borrow_mut(|messages| messages.push(message));
+        }
+      }
+
+      fn flush(&self) {}
+    }
+    log::set_logger(&Logger).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
+
+    for (status, reason, redirected) in [
+      (403, None, false),
+      (502, None, true),
+      (401, Some("access denied"), false),
+    ] {
+      let body = "<html>response-body-secret</html>";
+      let mut responses = Vec::new();
+      if redirected {
+        responses.push(
+          "HTTP/1.1 307 Temporary Redirect\r\nLocation: /path-secret?token=query-secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        );
+      }
+      let reason_header = reason
+        .map(|reason| format!("x-private-pan-globalprotect: {reason}\r\n"))
+        .unwrap_or_default();
+      responses.push(format!(
+        "HTTP/1.1 {status} Error\r\nContent-Type: text/html\r\nSet-Cookie: cookie-secret\r\n{reason_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+      ));
+      let (_, origin, server) = crate::session::transport::tests::login_gateway(responses).await;
+      let mut client = GatewayLoginClient::new(origin.as_str(), test_params()).unwrap();
+      let credential = crate::credential::PasswordCredential::new("username-secret", "password-secret").into();
+      let error = client
+        .login(&credential, None, &CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+      server.await.unwrap();
+
+      assert_eq!(
+        error.to_string(),
+        format!("Gateway login error: {}", reason.unwrap_or("<none>"))
+      );
+      let messages = MESSAGES.with_borrow_mut(std::mem::take);
+      assert_eq!(messages.len(), 1);
+      let message = &messages[0];
+      for expected in [
+        format!("status={status}"),
+        format!("reason={}", reason.unwrap_or("<none>")),
+        format!("port={:?}", origin.port()),
+        format!("redirected={redirected}"),
+        format!("login_endpoint={}", !redirected),
+        "http=HTTP/1.1".into(),
+        "content_type=Some(\"text/html\")".into(),
+        "client_certificate=false".into(),
+        "ignore_tls_errors=false".into(),
+      ] {
+        assert!(message.contains(&expected), "missing {expected}: {message}");
+      }
+      assert!(!message.contains("secret"), "sensitive data in diagnostic: {message}");
+      assert!(!message.contains("127.0.0.1"), "unredacted origin: {message}");
+    }
   }
 
   #[tokio::test]
@@ -578,7 +625,6 @@ mod tests {
     assert!(
       matches!(client.login(&credential, None, &CancellationToken::new()).await.unwrap(), GatewayLogin::Authenticated(authentication) if authentication.mode() == crate::session::SessionMode::Tunnel)
     );
-    assert!(client.binding().is_none());
     assert!(matches!(
       client.extend_lifetime(&credential).await.unwrap(),
       GatewayLogin::Authenticated(_)
@@ -619,7 +665,6 @@ mod tests {
         .unwrap(),
       GatewayLogin::Authenticated(_)
     ));
-    assert!(client.binding().is_none());
     assert_eq!(server.await.unwrap().len(), 1);
   }
 
@@ -642,7 +687,6 @@ mod tests {
         .unwrap(),
       GatewayLogin::Authenticated(_)
     ));
-    assert!(client.binding().is_none());
     assert_eq!(
       server.await.unwrap()[0].0,
       "http://unresolvable.invalid/ssl-vpn/login.esp"
@@ -660,8 +704,11 @@ mod tests {
       response("<response status='success'/>"),
     ])
     .await;
-    let params =
-      GpParams::builder(crate::os_profile::OsProfile::builder(crate::os_profile::ClientOs::Linux).build()).build();
+    let params = GpParams::builder(
+      crate::os_profile::OsProfile::builder(crate::os_profile::ClientOs::Linux)
+        .build(crate::os_profile::test_snapshot()),
+    )
+    .build();
     let credential = crate::credential::PasswordCredential::new("alice", "password").into();
     let mut client = GatewayLoginClient {
       client,

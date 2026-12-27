@@ -18,6 +18,7 @@
 #include <config.h>
 
 #include "openconnect-internal.h"
+#include <inttypes.h>
 
 #if HAVE_JSON
 #include "json.h"
@@ -353,9 +354,6 @@ out:
 		xmlFreeDoc(xml_doc);
 	return result;
 }
-
-#define ESP_HEADER_SIZE (4 /* SPI */ + 4 /* sequence number */)
-#define ESP_FOOTER_SIZE (1 /* pad length */ + 1 /* next header */)
 
 #ifdef HAVE_ESP
 static int check_hmac_algo(struct openconnect_info *v, const char *s)
@@ -701,7 +699,8 @@ static int gpst_parse_config_xml(struct openconnect_info *vpninfo, xmlNode *xml_
 					     gpst_esp_enc_name(vpninfo->esp_enc), vpninfo->esp_enc,
 					     gpst_esp_hmac_name(vpninfo->esp_hmac), vpninfo->esp_hmac,
 					     vpninfo->enc_key_len, vpninfo->hmac_key_len,
-					     vpninfo->esp_gcm_icv, ntohl(eo->spi), ntohl(ei->spi));
+					     vpninfo->esp_gcm_icv, (unsigned int)ntohl(eo->spi),
+					     (unsigned int)ntohl(ei->spi));
 				if (!(vpninfo->esp_enc > 0 && vpninfo->enc_key_len > 0 &&
 				      (esp_uses_gcm(vpninfo) ||
 				       (vpninfo->esp_hmac > 0 && vpninfo->hmac_key_len > 0))))
@@ -790,12 +789,12 @@ static int gpst_parse_config_xml(struct openconnect_info *vpninfo, xmlNode *xml_
 
 	if (vpninfo->gp_nlb.enabled) {
 		vpn_progress(vpninfo, PRG_INFO,
-			     _("NLB enabled: hs_key=%d bytes enc_hs_key=%s(%zu bytes b64) tunnel_opaque=%s(%zu bytes b64) vip=%s connected_gw=%s opaque_valid_for=%llds\n"),
+			     _("NLB enabled: hs_key=%d bytes enc_hs_key=%s(%" PRIu64 " bytes b64) tunnel_opaque=%s(%" PRIu64 " bytes b64) vip=%s connected_gw=%s opaque_valid_for=%llds\n"),
 			     vpninfo->gp_nlb.hs_key_len,
 			     vpninfo->gp_nlb.enc_hs_key ? "present" : "missing",
-			     vpninfo->gp_nlb.enc_hs_key ? strlen(vpninfo->gp_nlb.enc_hs_key) : 0,
+			     (uint64_t)(vpninfo->gp_nlb.enc_hs_key ? strlen(vpninfo->gp_nlb.enc_hs_key) : 0),
 			     vpninfo->gp_nlb.tunnel_opaque ? "present" : "missing",
-			     vpninfo->gp_nlb.tunnel_opaque ? strlen(vpninfo->gp_nlb.tunnel_opaque) : 0,
+			     (uint64_t)(vpninfo->gp_nlb.tunnel_opaque ? strlen(vpninfo->gp_nlb.tunnel_opaque) : 0),
 			     vpninfo->gp_nlb.tunnel_vip ?: "unknown",
 			     vpninfo->gp_nlb.connected_gw_ip ?: "unknown",
 			     (long long)(vpninfo->gp_nlb.opaque_valid_until ?
@@ -900,6 +899,34 @@ static int gpst_build_getconfig_request(struct openconnect_info *vpninfo,
 	append_opt(request_body, "os-version", openconnect_get_gp_os_version(vpninfo));
 	append_opt(request_body, "hmac-algo", "sha1,");
 	append_opt(request_body, "enc-algo", "aes-256-gcm,aes-128-gcm,aes-128-cbc,");
+	if (!strcmp(gpst_os_name(vpninfo), "iOS")) {
+		/* Mobile clients send explicit tunnel fields, not the login cookie's
+		 * desktop metadata. Keep the stored cookie intact for HIP/logout. */
+		struct sockaddr_storage local;
+		socklen_t length = sizeof(local);
+		char address[NI_MAXHOST];
+		const char *ipv4 = "", *ipv6 = "";
+
+		if (!getsockname(vpninfo->ssl_fd, (struct sockaddr *)&local, &length) &&
+		    !getnameinfo((struct sockaddr *)&local, length, address, sizeof(address), NULL, 0, NI_NUMERICHOST)) {
+			if (local.ss_family == AF_INET)
+				ipv4 = address;
+			else if (local.ss_family == AF_INET6)
+				ipv6 = address;
+		}
+		append_opt(request_body, "client-ip", ipv4);
+		append_opt(request_body, "client-ipv6", ipv6);
+		append_opt(request_body, "serialno", "");
+		append_opt(request_body, "joined-domain", "");
+		append_opt(request_body, "vpn-type", "App Level VPN");
+		filter_opts(request_body, vpninfo->cookie, "user,portal,authcookie", 1);
+		if (old_addr || old_addr6) {
+			append_opt(request_body, "preferred-ip", old_addr);
+			append_opt(request_body, "preferred-ipv6", old_addr6);
+		} else
+			filter_opts(request_body, vpninfo->cookie, "preferred-ip,preferred-ipv6", 1);
+		return buf_error(request_body);
+	}
 	append_opt(request_body, "clientgpversion", app_version);
 	if (openconnect_get_gp_host_id(vpninfo))
 		append_opt(request_body, "host-id", openconnect_get_gp_host_id(vpninfo));
@@ -958,16 +985,12 @@ static int gpst_get_config(struct openconnect_info *vpninfo)
 			no_esp_reason = _("ESP disabled");
 		else if (vpninfo->dtls_state == DTLS_NOSECRET)
 			no_esp_reason = _("No ESP keys received");
+		else
+			vpninfo->ip_info.mtu = esp_calculate_mtu(vpninfo);
 #else
 		no_esp_reason = _("ESP support not available in this build");
 #endif
-		if (!no_esp_reason)
-			vpninfo->ip_info.mtu = calculate_mtu(
-				vpninfo, 1,
-				ESP_HEADER_SIZE + esp_trailer_len(vpninfo) + esp_wire_iv_len(vpninfo),
-				esp_uses_gcm(vpninfo) ? 1 : ESP_FOOTER_SIZE,
-				esp_uses_gcm(vpninfo) ? 1 : 16);
-		else
+		if (no_esp_reason)
 			vpninfo->ip_info.mtu = calculate_mtu(vpninfo, 0, TLS_OVERHEAD, 0, 1);
 
 		vpn_progress(vpninfo, PRG_ERR,
@@ -1212,7 +1235,7 @@ out:
 	return result;
 }
 
-#if !defined(_WIN32) && !defined(__native_client__)
+#if !defined(_WIN32) && !defined(__native_client__) && !OC_IOS
 
 static int hip_cancel_pending(struct openconnect_info *vpninfo)
 {
@@ -1352,7 +1375,7 @@ abort_child:
 }
 #endif
 
-#if !defined(_WIN32) && !defined(__native_client__)
+#if !defined(_WIN32) && !defined(__native_client__) && !OC_IOS
 static void free_hip_child_environment(char **environment)
 {
 	char **entry = environment;
@@ -1396,7 +1419,7 @@ static int run_hip_script(struct openconnect_info *vpninfo,
 	const struct openconnect_gp_hip_request *request,
 	const struct openconnect_gp_hip_control *control, struct oc_text_buf *report_buf)
 {
-#if !defined(_WIN32) && !defined(__native_client__)
+#if !defined(_WIN32) && !defined(__native_client__) && !OC_IOS
 	int pipefd[2];
 	int ret;
 	pid_t child;
@@ -1404,7 +1427,7 @@ static int run_hip_script(struct openconnect_info *vpninfo,
 	char **environment;
 #endif
 
-#if defined(_WIN32) || defined(__native_client__)
+#if defined(_WIN32) || defined(__native_client__) || OC_IOS
 	vpn_progress(vpninfo, PRG_ERR,
 		     _("Error: Running the 'HIP Report' script on this platform is not yet implemented.\n"));
 	return -EPERM;
@@ -1561,7 +1584,7 @@ static int hip_invocation_check(void *data)
 	struct timespec now;
 	long long elapsed;
 	int ret;
-#if !defined(_WIN32) && !defined(__native_client__)
+#if !defined(_WIN32) && !defined(__native_client__) && !OC_IOS
 	if (hip_cancel_pending(invocation->vpninfo))
 		return -EINTR;
 #endif
@@ -1633,7 +1656,7 @@ int openconnect_collect_gp_hip_report(struct openconnect_info *vpninfo,
 			break;
 		case -E2BIG:
 			vpn_progress(vpninfo, PRG_ERR,
-				     _("HIP report generation exceeded the %zu-byte output limit.\n"), capacity);
+				     _("HIP report generation exceeded the %" PRIu64 "-byte output limit.\n"), (uint64_t)capacity);
 			break;
 		case -ETIMEDOUT:
 			vpn_progress(vpninfo, PRG_ERR, _("HIP report generation timed out.\n"));
@@ -1654,7 +1677,7 @@ int openconnect_collect_gp_hip_report(struct openconnect_info *vpninfo,
 		return ret;
 	if (*written > capacity) {
 		vpn_progress(vpninfo, PRG_ERR,
-			     _("HIP report exceeds the %zu-byte output limit.\n"), capacity);
+			     _("HIP report exceeds the %" PRIu64 "-byte output limit.\n"), (uint64_t)capacity);
 		return -E2BIG;
 	}
 	if (!*written) {

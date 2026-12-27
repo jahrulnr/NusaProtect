@@ -16,16 +16,22 @@ on:
       gp_branch:
         description: 'GlobalProtect-openconnect ref to build (use the matching tag for stable builds)'
         required: true
-        default: dev
+        default: release/next
       gpgui_branch:
         description: 'gpgui branch or tag to build and test (use the matching tag for stable builds)'
         required: true
-        default: dev
+        default: release/next
       build_macos:
         description: 'Build Apple Silicon artifacts for this run'
         required: true
         default: false
         type: boolean
+      macos_gui:
+        description: 'macOS shell to build; NSH also runs its separate macOS/Linux checks'
+        required: true
+        default: nsh
+        type: choice
+        options: [tauri, nsh]
       build_bsd:
         description: 'Build FreeBSD/OpenBSD packages for this run'
         required: true
@@ -33,6 +39,11 @@ on:
         type: boolean
       build_bsd_arm64:
         description: 'Build optional FreeBSD/OpenBSD arm64 packages for this run. Slow and disabled by default'
+        required: true
+        default: false
+        type: boolean
+      build_windows:
+        description: 'Build Windows x64 and ARM64 NSH installers'
         required: true
         default: false
         type: boolean
@@ -54,6 +65,14 @@ concurrency:
 jobs:
   validate-inputs:
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      gp_sha: ${{ steps.identity.outputs.gp_sha }}
+      gpgui_sha: ${{ steps.identity.outputs.gpgui_sha }}
+      version: ${{ steps.identity.outputs.version }}
+      build_version: ${{ steps.identity.outputs.build_version }}
     steps:
     - name: Validate stable refs
       env:
@@ -69,6 +88,54 @@ jobs:
           fi
         fi
 
+    - name: Checkout CI helpers
+      uses: actions/checkout@v6
+    - name: Restore selected sources on retry
+      id: restored
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        artifacts="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100")"
+        existing="$(jq -r '.artifacts[] | select(.name == "build-source-refs") | .id' <<<"$artifacts")"
+        if [[ -n "$existing" ]]; then
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name build-source-refs --dir selected-sources
+          echo "cached=true" >> "$GITHUB_OUTPUT"
+        elif [[ "$GITHUB_RUN_ATTEMPT" -gt 1 ]]; then
+          echo "Retained source refs are unavailable; start a fresh dispatch." >&2
+          exit 1
+        else
+          echo "cached=false" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Select public source
+      if: steps.restored.outputs.cached != 'true'
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.sha }}
+        path: selected/gp
+    - name: Select private source
+      if: steps.restored.outputs.cached != 'true'
+      uses: ./.github/actions/checkout-private
+      with:
+        token: ${{ secrets.GH_PAT }}
+        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gpgui_branch || github.ref_name }}
+        path: selected/gpgui
+    - name: Record selected sources and versions
+      id: identity
+      run: |
+        python3 scripts/record-build-sources.py selected-sources/sources.json \
+          --gp selected/gp --gpgui selected/gpgui \
+          --build-version "${{ github.run_number }}.${{ github.run_attempt }}"
+    - name: Retain selected sources for retries
+      if: steps.restored.outputs.cached != 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: build-source-refs
+        path: selected-sources/sources.json
+        retention-days: 30
+
+
   test-gp:
     needs: validate-inputs
     runs-on: ubuntu-latest
@@ -78,7 +145,7 @@ jobs:
       with:
         token: ${{ secrets.GH_PAT }}
         repository: yuezk/GlobalProtect-openconnect
-        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
+        ref: ${{ needs.validate-inputs.outputs.gp_sha }}
         submodules: recursive
     - name: Run Rust tests as a non-root user with focused privilege checks
       run: |
@@ -96,7 +163,7 @@ jobs:
             # Tauri generates schemas in the source tree. Keep the host checkout read-only.
             cp -R /workspace /tmp/gp-test-workspace
             cd /tmp/gp-test-workspace
-            cargo test --workspace --locked
+            cargo test --workspace --locked --features gpapi/openssl-tests
 
             # Exercise only the paths that require an actual root process.
             sudo -E env PATH="$PATH" PKEXEC_UID="$(id -u)" cargo test --locked -p gpapi \
@@ -118,7 +185,7 @@ jobs:
       uses: actions/checkout@v6
       with:
         repository: yuezk/GlobalProtect-openconnect
-        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
+        ref: ${{ needs.validate-inputs.outputs.gp_sha }}
         submodules: recursive
         path: source/gp
         persist-credentials: false
@@ -131,11 +198,21 @@ jobs:
       uses: ./.ci/.github/actions/checkout-private
       with:
         token: ${{ secrets.GH_PAT }}
-        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gpgui_branch || github.ref_name }}
+        ref: ${{ needs.validate-inputs.outputs.gpgui_sha }}
         path: source/gpgui
     - name: Run frontend and Rust unit tests as an ordinary user
       timeout-minutes: 80
       run: bash .ci/scripts/test-private-desktop.sh "$PWD/source"
+
+  check-nsh:
+    needs: validate-inputs
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_macos && inputs.macos_gui == 'nsh') || (startsWith(github.ref, 'refs/tags/') && vars.BUILD_MACOS_ON_TAG == 'true') }}
+    uses: ./.github/workflows/check-nsh.yaml
+    with:
+      gp_ref: ${{ needs.validate-inputs.outputs.gp_sha }}
+      gpgui_ref: ${{ needs.validate-inputs.outputs.gpgui_sha }}
+    secrets:
+      GH_PAT: ${{ secrets.GH_PAT }}
 
   tarball:
     needs: validate-inputs
@@ -152,7 +229,7 @@ jobs:
       with:
         token: ${{ secrets.GH_PAT }}
         repository: yuezk/GlobalProtect-openconnect
-        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
+        ref: ${{ needs.validate-inputs.outputs.gp_sha }}
         path: source/gp
         submodules: recursive
 
@@ -234,14 +311,19 @@ jobs:
     if: ${{ !(startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.channel == 'stable')) }}
     needs:
     - tarball
+    - build-gpgui-glibc
+    - build-gpgui-musl
+    - build-gpgui-nsh
     strategy:
       fail-fast: false
       matrix:
         os:
           - runner: ubuntu-latest
             arch: amd64
+            uname: x86_64
           - runner: ubuntu-24.04-arm
             arch: ubuntu-24.04-arm
+            uname: aarch64
         package: [deb, rpm, pkg, apk, binary, ubuntu-rolling]
     runs-on: ${{ matrix.os.runner }}
     name: build-gp (${{ matrix.package }}, ${{ matrix.os.arch }})
@@ -255,22 +337,41 @@ jobs:
       with:
         name: artifact-source
         path: build-gp-${{ matrix.package }}
+    - name: Download Tauri for this package
+      uses: actions/download-artifact@v8
+      with:
+        name: artifact-gpgui${{ matrix.package == 'apk' && '-musl' || '' }}-${{ matrix.os.arch }}
+        path: gui-assets
+    - name: Download Native Shell for this package
+      uses: actions/download-artifact@v8
+      with:
+        name: artifact-gpgui-nsh${{ matrix.package == 'apk' && '-musl' || '' }}-${{ matrix.os.uname }}
+        path: gui-assets
     - name: Build ${{ matrix.package }} package in Docker
       # LIBXML2_STATIC is needed to avoid the dynamic linking issue on different distros
       run: |
         docker run --rm \
           -e COREPACK_INTEGRITY_KEYS=0 \
           -e LIBXML2_STATIC=1 \
-          -v $(pwd)/build-gp-${{ matrix.package }}:/workspace \
+          -e INCLUDE_GUI=1 \
+          -e GUI_ASSET_BASE=file:///gui-assets \
+          -v "$PWD/gui-assets:/gui-assets:ro" \
+          -v "$PWD/build-gp-${{ matrix.package }}:/workspace" \
           yuezk/gpdev:${{ matrix.package }}-builder-tauri2
+    - name: Checkout package verification script
+      uses: actions/checkout@v6
+      with:
+        path: .ci
+        sparse-checkout: scripts
+        persist-credentials: false
     - name: Install ${{ matrix.package }} package in Docker
       run: |
         docker run --rm \
+          -v "$PWD/.ci/scripts/verify-linux-package.sh:/verify-linux-package.sh:ro" \
           -e COREPACK_INTEGRITY_KEYS=0 \
-          -e GPGUI_INSTALLED=0 \
-          -v $(pwd)/build-gp-${{ matrix.package }}:/workspace \
+          -v "$PWD/build-gp-${{ matrix.package }}:/workspace" \
           yuezk/gpdev:${{ matrix.package }}-builder-tauri2 \
-          bash install.sh
+          bash -ec 'bash install.sh && bash /verify-linux-package.sh "$1"' _ "${{ matrix.package }}"
     # Don't upload package for ubuntu-rolling because it's duplicate of deb package
     - name: Upload ${{ matrix.package }} package
       if: ${{ matrix.package != 'ubuntu-rolling' }}
@@ -282,6 +383,7 @@ jobs:
           build-gp-${{ matrix.package }}/artifacts/*
 
   build-docker-image:
+    needs: validate-inputs
     if: ${{ !(startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.channel == 'stable')) }}
     strategy:
       fail-fast: false
@@ -302,7 +404,7 @@ jobs:
       with:
         token: ${{ secrets.GH_PAT }}
         repository: yuezk/GlobalProtect-openconnect
-        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
+        ref: ${{ needs.validate-inputs.outputs.gp_sha }}
         submodules: recursive
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v4
@@ -364,9 +466,10 @@ jobs:
     name: build-gpgui (glibc)
     uses: ./.github/workflows/build-gpgui-linux.yaml
     with:
-      gp_ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
-      gpgui_ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gpgui_branch || github.ref_name }}
+      gp_ref: ${{ needs.validate-inputs.outputs.gp_sha }}
+      gpgui_ref: ${{ needs.validate-inputs.outputs.gpgui_sha }}
       channel: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'stable' }}
+      build: ${{ needs.validate-inputs.outputs.build_version }}
       builder: gpgui-builder-tauri2
       verify_desktop_assets: true
     secrets:
@@ -377,25 +480,60 @@ jobs:
     name: build-gpgui (musl)
     uses: ./.github/workflows/build-gpgui-linux.yaml
     with:
-      gp_ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
-      gpgui_ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gpgui_branch || github.ref_name }}
+      gp_ref: ${{ needs.validate-inputs.outputs.gp_sha }}
+      gpgui_ref: ${{ needs.validate-inputs.outputs.gpgui_sha }}
       channel: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'stable' }}
+      build: ${{ needs.validate-inputs.outputs.build_version }}
       builder: gpgui-alpine-builder-tauri2
       artifact_suffix: -musl
     secrets:
       GH_PAT: ${{ secrets.GH_PAT }}
 
+  build-gpgui-nsh:
+    needs: validate-inputs
+    uses: ./.github/workflows/build-gpgui-nsh-linux.yaml
+    with:
+      gp_ref: ${{ needs.validate-inputs.outputs.gp_sha }}
+      gpgui_ref: ${{ needs.validate-inputs.outputs.gpgui_sha }}
+      channel: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'stable' }}
+      build: ${{ needs.validate-inputs.outputs.build_version }}
+    secrets:
+      GH_PAT: ${{ secrets.GH_PAT }}
+
+  build-windows:
+    needs: validate-inputs
+    permissions:
+      contents: read
+      id-token: write
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_windows) || (startsWith(github.ref, 'refs/tags/') && vars.BUILD_WINDOWS_ON_TAG == 'true') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: [x64, arm64]
+    uses: ./.github/workflows/build-windows.yaml
+    with:
+      architecture: ${{ matrix.architecture }}
+      gp_ref: ${{ needs.validate-inputs.outputs.gp_sha }}
+      gpgui_ref: ${{ needs.validate-inputs.outputs.gpgui_sha }}
+      channel: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'stable' }}
+      build: ${{ needs.validate-inputs.outputs.build_version }}
+    secrets:
+      GH_PAT: ${{ secrets.GH_PAT }}
+      WINDOWS_UPDATE_PRIVATE_KEY: ${{ secrets.WINDOWS_UPDATE_PRIVATE_KEY }}
+
   nix-source:
-    needs: [build-gpgui-glibc]
+    needs: [validate-inputs, build-gpgui-glibc, build-gpgui-nsh]
     strategy:
       fail-fast: false
       matrix:
         platform:
           - runner: ubuntu-latest
             system: x86_64-linux
+            nsh_arch: x86_64
             artifact_arch: amd64
           - runner: ubuntu-24.04-arm
             system: aarch64-linux
+            nsh_arch: aarch64
             artifact_arch: ubuntu-24.04-arm
     runs-on: ${{ matrix.platform.runner }}
     name: nix-source (${{ matrix.platform.system }})
@@ -407,7 +545,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           token: ${{ secrets.GH_PAT }}
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
+          ref: ${{ needs.validate-inputs.outputs.gp_sha }}
           submodules: recursive
           path: gp
       - name: Download current GUI artifact
@@ -415,6 +553,11 @@ jobs:
         with:
           name: artifact-gpgui-${{ matrix.platform.artifact_arch }}
           path: nix-artifacts/gui
+      - name: Download current Native Shell artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: artifact-gpgui-nsh-${{ matrix.platform.nsh_arch }}
+          path: nix-artifacts/nsh
       - name: Install Nix
         uses: cachix/install-nix-action@v31
       - name: Configure current source and GUI inputs
@@ -423,6 +566,9 @@ jobs:
           gui_archive=$(find "$PWD/nix-artifacts/gui" -name '*.bin.tar.xz' -type f)
           test -f "$gui_archive"
           echo "GP_GUI_ARCHIVE=$gui_archive" >> "$GITHUB_ENV"
+          nsh_archive="$PWD/nix-artifacts/nsh/gpgui-nsh_${{ matrix.platform.nsh_arch }}.bin.tar.xz"
+          test -f "$nsh_archive"
+          echo "GP_NSH_ARCHIVE=$nsh_archive" >> "$GITHUB_ENV"
       - name: Build source package
         run: |
           nix build --impure --file gp/nix/ci.nix source \
@@ -435,16 +581,18 @@ jobs:
             --extra-experimental-features "nix-command flakes" --print-build-logs
 
   nix-prebuilt:
-    needs: [build-gp, build-gpgui-glibc]
+    needs: [validate-inputs, build-gp, build-gpgui-glibc, build-gpgui-nsh]
     strategy:
       fail-fast: false
       matrix:
         platform:
           - runner: ubuntu-latest
             system: x86_64-linux
+            nsh_arch: x86_64
             artifact_arch: amd64
           - runner: ubuntu-24.04-arm
             system: aarch64-linux
+            nsh_arch: aarch64
             artifact_arch: ubuntu-24.04-arm
         nixpkgs: [locked, nixos-25.11, nixos-26.05, nixpkgs-unstable]
     runs-on: ${{ matrix.platform.runner }}
@@ -457,7 +605,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           token: ${{ secrets.GH_PAT }}
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
+          ref: ${{ needs.validate-inputs.outputs.gp_sha }}
           submodules: recursive
           path: gp
       - name: Download current Linux binary artifact
@@ -470,6 +618,11 @@ jobs:
         with:
           name: artifact-gpgui-${{ matrix.platform.artifact_arch }}
           path: nix-artifacts/gui
+      - name: Download current Native Shell artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: artifact-gpgui-nsh-${{ matrix.platform.nsh_arch }}
+          path: nix-artifacts/nsh
       - name: Install Nix
         uses: cachix/install-nix-action@v31
       - name: Configure current artifact inputs
@@ -481,6 +634,9 @@ jobs:
           test -f "$gui_archive"
           echo "GP_BINARY_ARCHIVE=$binary_archive" >> "$GITHUB_ENV"
           echo "GP_GUI_ARCHIVE=$gui_archive" >> "$GITHUB_ENV"
+          nsh_archive="$PWD/nix-artifacts/nsh/gpgui-nsh_${{ matrix.platform.nsh_arch }}.bin.tar.xz"
+          test -f "$nsh_archive"
+          echo "GP_NSH_ARCHIVE=$nsh_archive" >> "$GITHUB_ENV"
       - name: Build package through host NixOS module
         run: |
           nix build --impure --file gp/nix/ci.nix module \
@@ -491,16 +647,32 @@ jobs:
         run: |
           nix build --impure --file gp/nix/ci.nix prebuilt \
             --extra-experimental-features "nix-command flakes" --print-build-logs
+      - name: Install and run downloaded Native Shell through the Nix installer
+        if: matrix.nixpkgs == 'locked'
+        run: |
+          gui_archive="$GP_NSH_ARCHIVE"
+          target="$RUNNER_TEMP/nix-gui-install/gpgui-nsh"
+          mkdir -p "$(dirname "$target")"
+          checksum=$(sha256sum "$gui_archive" | cut -d ' ' -f1)
+          result/libexec/gpclient/gp-gui-installer "$gui_archive" "$checksum" "$target"
+          test -L "$target"
+          test "$("$target" --version)" = "$(result/bin/gpgui-nsh --version)"
       - name: Test prebuilt runtime in NixOS
         if: matrix.nixpkgs == 'locked' && matrix.platform.system == 'x86_64-linux'
         run: |
-          nix build --impure --file gp/nix/ci.nix runtime-prebuilt \
+          nix build --impure --file gp/nix/ci.nix runtime-prebuilt graphical-prebuilt \
             --extra-experimental-features "nix-command flakes" --print-build-logs
 
   build-macos:
     name: build-macos
-    needs: [test-gp, test-gpgui]
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_macos) || (startsWith(github.ref, 'refs/tags/') && vars.BUILD_MACOS_ON_TAG == 'true') }}
+    needs: [validate-inputs, test-gp, test-gpgui, check-nsh]
+    if: >-
+      ${{ !cancelled() &&
+          needs.validate-inputs.result == 'success' &&
+          needs.test-gp.result == 'success' && needs.test-gpgui.result == 'success' &&
+          (needs.check-nsh.result == 'success' || needs.check-nsh.result == 'skipped') &&
+          ((github.event_name == 'workflow_dispatch' && inputs.build_macos) ||
+           (startsWith(github.ref, 'refs/tags/') && vars.BUILD_MACOS_ON_TAG == 'true')) }}
     permissions:
       contents: read
     concurrency:
@@ -509,6 +681,8 @@ jobs:
     runs-on: ${{ vars.MACOS_RUNNER || 'macos-15' }}
     environment: macos-release
     timeout-minutes: 120
+    env:
+      MACOS_GUI: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_gui || 'nsh' }}
     steps:
       - name: Verify runner architecture
         run: test "$(uname -m)" = arm64
@@ -535,14 +709,14 @@ jobs:
         uses: ./.ci/.github/actions/checkout-private
         with:
           token: ${{ secrets.GH_PAT }}
-          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.gpgui_branch || github.ref_name) }}
+          ref: ${{ needs.validate-inputs.outputs.gpgui_sha }}
           path: source/gpgui
 
       - name: Checkout GlobalProtect-openconnect source
         uses: actions/checkout@v6
         with:
           repository: yuezk/GlobalProtect-openconnect
-          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref) }}
+          ref: ${{ needs.validate-inputs.outputs.gp_sha }}
           path: source/gp
           submodules: recursive
 
@@ -571,7 +745,7 @@ jobs:
           FEED_URL: ${{ vars.SPARKLE_FEED_URL }}
           CHANNEL: ${{ (github.event_name == 'workflow_dispatch' && inputs.channel || 'stable') }}
           RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && (inputs.channel == 'stable' && inputs.gp_branch || 'snapshot') || github.ref_name) }}
-          BUILD_VERSION: ${{ format('{0}.{1}', github.run_number, github.run_attempt) }}
+          BUILD_VERSION: ${{ needs.validate-inputs.outputs.build_version }}
         run: |
           set -euo pipefail
 
@@ -616,6 +790,12 @@ jobs:
             ninja \
             pkgconf \
             python
+          rustup toolchain install 1.97.0 --profile minimal
+
+      - name: Prepare cached native dependencies
+        uses: ./.ci/.github/actions/macos-native-deps
+        with:
+          gpgui-directory: source/gpgui
 
       - name: Import signing identity
         env:
@@ -688,6 +868,7 @@ jobs:
       - name: Build macOS release artifacts
         env:
           CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'stable' }}
+          GPGUI_GIT_COMMIT: ${{ needs.validate-inputs.outputs.gpgui_sha }}
           SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
           GPGUI_LICENSE_SIGNING_KEYS: ${{ vars.GPGUI_LICENSE_SIGNING_KEYS }}
         run: |
@@ -698,7 +879,7 @@ jobs:
             if [[ "$CHANNEL" == "snapshot" ]]; then
               export GPGUI_RELEASE_DEVTOOLS=1
             fi
-            source/gpgui/scripts/build-macos.sh dmg release
+            source/gpgui/scripts/build-macos.sh dmg release --gui "$MACOS_GUI"
           ) 2>&1 | awk '
             /^MACOS_STAGE: (Native dependencies|Components|Frontend|Application|Bundle|Bundle icons|Bundle metadata|Bundle licenses|Bundle libraries|Bundle frameworks|Bundle optimization|Signing|Validation|App notarization|Update archive|Disk image|Disk image notarization|Complete)$/ {
               print "::notice::" $0
@@ -732,12 +913,18 @@ jobs:
           CHANNEL: ${{ (github.event_name == 'workflow_dispatch' && inputs.channel || 'stable') }}
           RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && (inputs.channel == 'stable' && inputs.gp_branch || 'snapshot') || github.ref_name) }}
           REQUEST_ID: ${{ format('{0}.{1}.macos', github.run_id, github.run_attempt) }}
-          BUILD_VERSION: ${{ format('{0}.{1}', github.run_number, github.run_attempt) }}
+          BUILD_VERSION: ${{ needs.validate-inputs.outputs.build_version }}
           WORKFLOW_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           GP_REF="$(git -C source/gp rev-parse HEAD)"
           GPGUI_REF="$(git -C source/gpgui rev-parse HEAD)"
-          export GP_REF GPGUI_REF
+          GUI="$(plutil -extract GPDesktopShell raw 'source/gpgui/target/release/bundle/macos/GP Connect.app/Contents/Info.plist')"
+          if [[ "$GUI" != "$MACOS_GUI" ]]; then
+            echo "Built desktop shell does not match the selected GUI" >&2
+            exit 1
+          fi
+          export GP_REF GPGUI_REF GUI
           python3 - <<'PYTHON'
           import hashlib
           import json
@@ -745,7 +932,7 @@ jobs:
           from pathlib import Path
           directory = Path("release-assets")
           metadata = {key.lower(): os.environ[key] for key in (
-              "CHANNEL", "RELEASE_TAG", "GP_REF", "GPGUI_REF", "REQUEST_ID", "BUILD_VERSION", "WORKFLOW_SHA")}
+              "CHANNEL", "RELEASE_TAG", "GP_REF", "GPGUI_REF", "REQUEST_ID", "BUILD_VERSION", "WORKFLOW_SHA", "GUI")}
           metadata["artifact_version"] = os.environ["MACOS_ARTIFACT_VERSION"]
           metadata["assets"] = {
               file.name: hashlib.sha256(file.read_bytes()).hexdigest()
@@ -815,7 +1002,7 @@ jobs:
         PY
 
   build-gpgui-frontend:
-    needs: setup-bsd-matrix
+    needs: [validate-inputs, setup-bsd-matrix]
     if: ${{ needs.setup-bsd-matrix.outputs.enabled == 'true' }}
     runs-on: ubuntu-latest
     steps:
@@ -829,7 +1016,7 @@ jobs:
       with:
         token: ${{ secrets.GH_PAT }}
         repository: yuezk/GlobalProtect-openconnect
-        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
+        ref: ${{ needs.validate-inputs.outputs.gp_sha }}
         path: gpgui-frontend/gp
         submodules: recursive
     - name: Checkout CI helpers
@@ -841,7 +1028,7 @@ jobs:
       uses: ./.ci/.github/actions/checkout-private
       with:
         token: ${{ secrets.GH_PAT }}
-        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gpgui_branch || github.ref_name }}
+        ref: ${{ needs.validate-inputs.outputs.gpgui_sha }}
         path: gpgui-frontend/gpgui
     - name: Build gpgui frontend
       run: |
@@ -863,6 +1050,7 @@ jobs:
 
   build-bsd:
     needs:
+      - validate-inputs
       - setup-bsd-matrix
       - build-gpgui-frontend
     if: ${{ needs.setup-bsd-matrix.outputs.enabled == 'true' }}
@@ -879,7 +1067,7 @@ jobs:
       with:
         token: ${{ secrets.GH_PAT }}
         repository: yuezk/GlobalProtect-openconnect
-        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
+        ref: ${{ needs.validate-inputs.outputs.gp_sha }}
         path: ${{ matrix.workspace }}/gp
         submodules: recursive
     - name: Checkout CI helpers
@@ -891,7 +1079,7 @@ jobs:
       uses: ./.ci/.github/actions/checkout-private
       with:
         token: ${{ secrets.GH_PAT }}
-        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gpgui_branch || github.ref_name }}
+        ref: ${{ needs.validate-inputs.outputs.gpgui_sha }}
         path: ${{ matrix.workspace }}/gpgui
     - name: Download gpgui frontend
       uses: actions/download-artifact@v8
@@ -918,29 +1106,52 @@ jobs:
             gmake \
             pkgconf \
             libxml2 \
+            liblz4 \
             gnutls \
             p11-kit \
             nettle \
             gmp \
             gnome-keyring \
-            libayatana-appindicator \
             polkit \
             webkit2-gtk_41
+          pkgconf --exists libxml-2.0 liblz4 gnutls p11-kit-1 hogweed nettle gmp
         run: |
           set -eu
+          exec 3>&1
           (
             set -eu
-            export GPGUI_BUILD_VERSION=${{ github.run_number }}.${{ github.run_attempt }}
+            export GPGUI_BUILD_VERSION=${{ needs.validate-inputs.outputs.build_version }}
             export GPGUI_UPDATE_CHANNEL=${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'stable' }}
             export GPGUI_LICENSE_SIGNING_KEYS='${{ vars.GPGUI_LICENSE_SIGNING_KEYS }}'
 
             cd "${{ matrix.workspace }}/gp"
-            cargo build --release --workspace
+            echo "BSD public components: started." >&3
+            cargo build --release --workspace >&3 2>&3
+            echo "BSD public components: passed." >&3
 
             cd ../gpgui/apps/desktop/src-tauri
-            cargo build --release --workspace
+            echo "BSD desktop: started." >&3
+            diagnostics="$(mktemp)"
+            trap 'rm -f "$diagnostics" || true' EXIT
+            if cargo build --release -p gpgui >"$diagnostics" 2>&1; then
+              echo "BSD desktop: passed." >&3
+            else
+              status=$?
+              sed -n 's/.*\(error\[E[0-9][0-9][0-9][0-9]\]\).*/::error::BSD Rust diagnostic: \1/p' "$diagnostics" | sort -u >&3 || true
+              if grep -q 'No space left on device' "$diagnostics"; then
+                echo "::error::BSD desktop compilation: insufficient disk space." >&3
+              fi
+              if grep -Eq 'signal: 9, SIGKILL|ld terminated with signal 9|Killed signal terminated program' "$diagnostics"; then
+                echo "::error::BSD desktop compilation: compiler or linker killed by SIGKILL." >&3
+              fi
+              if grep -Eq 'undefined reference to|undefined symbol:' "$diagnostics"; then
+                echo "::error::BSD desktop compilation: unresolved linker symbols." >&3
+              fi
+              exit "$status"
+            fi
 
             cd ../../../../gp
+            echo "BSD packaging: started." >&3
             gmake "${{ matrix.package_target }}" GPGUI_BINARY=../gpgui/target/release/gpgui
             pkg install -y ".build/${{ matrix.artifact_dir }}"/artifacts/*.pkg
             gpclient --version
@@ -948,6 +1159,7 @@ jobs:
             gpgui --version
             rm -rf target ../gpgui/target
             find ".build/${{ matrix.artifact_dir }}" -mindepth 1 -maxdepth 1 ! -name artifacts -exec rm -rf {} +
+            echo "BSD packaging: passed." >&3
           ) >/dev/null 2>&1
           echo "BSD build passed."
     - name: Build on OpenBSD
@@ -987,21 +1199,43 @@ jobs:
           ln -sf /usr/local/bin/automake-1.17 /usr/local/bin/automake
         run: |
           set -eu
+          exec 3>&1
           (
             set -eu
             export AUTOCONF_VERSION=2.72
             export AUTOMAKE_VERSION=1.17
-            export GPGUI_BUILD_VERSION=${{ github.run_number }}.${{ github.run_attempt }}
+            export GPGUI_BUILD_VERSION=${{ needs.validate-inputs.outputs.build_version }}
             export GPGUI_UPDATE_CHANNEL=${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'stable' }}
             export GPGUI_LICENSE_SIGNING_KEYS='${{ vars.GPGUI_LICENSE_SIGNING_KEYS }}'
 
             cd "${{ matrix.workspace }}/gp"
-            cargo build --release --workspace
+            echo "BSD public components: started." >&3
+            cargo build --release --workspace >&3 2>&3
+            echo "BSD public components: passed." >&3
 
             cd ../gpgui/apps/desktop/src-tauri
-            cargo build --release --workspace
+            echo "BSD desktop: started." >&3
+            diagnostics="$(mktemp)"
+            trap 'rm -f "$diagnostics" || true' EXIT
+            if cargo build --release -p gpgui >"$diagnostics" 2>&1; then
+              echo "BSD desktop: passed." >&3
+            else
+              status=$?
+              sed -n 's/.*\(error\[E[0-9][0-9][0-9][0-9]\]\).*/::error::BSD Rust diagnostic: \1/p' "$diagnostics" | sort -u >&3 || true
+              if grep -q 'No space left on device' "$diagnostics"; then
+                echo "::error::BSD desktop compilation: insufficient disk space." >&3
+              fi
+              if grep -Eq 'signal: 9, SIGKILL|ld terminated with signal 9|Killed signal terminated program' "$diagnostics"; then
+                echo "::error::BSD desktop compilation: compiler or linker killed by SIGKILL." >&3
+              fi
+              if grep -Eq 'undefined reference to|undefined symbol:' "$diagnostics"; then
+                echo "::error::BSD desktop compilation: unresolved linker symbols." >&3
+              fi
+              exit "$status"
+            fi
 
             cd ../../../../gp
+            echo "BSD packaging: started." >&3
             gmake "${{ matrix.package_target }}" GPGUI_BINARY=../gpgui/target/release/gpgui
             pkg_add -D unsigned ".build/${{ matrix.artifact_dir }}"/artifacts/*.tgz
             gpclient --version
@@ -1009,6 +1243,7 @@ jobs:
             gpgui --version
             rm -rf target ../gpgui/target
             find ".build/${{ matrix.artifact_dir }}" -mindepth 1 -maxdepth 1 ! -name artifacts -exec rm -rf {} +
+            echo "BSD packaging: passed." >&3
           ) >/dev/null 2>&1
           echo "BSD build passed."
     - name: Upload BSD package
@@ -1029,6 +1264,7 @@ jobs:
       attestations: write
       artifact-metadata: write
     needs:
+      - validate-inputs
       - test-gp
       - test-gpgui
       - nix-source
@@ -1039,6 +1275,8 @@ jobs:
       - build-docker-image
       - build-gpgui-glibc
       - build-gpgui-musl
+      - build-gpgui-nsh
+      - build-windows
       - setup-bsd-matrix
       - build-gpgui-frontend
       - build-bsd
@@ -1049,6 +1287,7 @@ jobs:
         NEEDS_JSON: ${{ toJson(needs) }}
         BSD_MATRIX_ENABLED: ${{ needs.setup-bsd-matrix.outputs.enabled }}
         IS_STABLE: ${{ (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.channel == 'stable')) }}
+        BUILD_WINDOWS: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_windows) || (startsWith(github.ref, 'refs/tags/') && vars.BUILD_WINDOWS_ON_TAG == 'true') }}
       run: |
         python3 - <<'PY'
         import json
@@ -1068,6 +1307,8 @@ jobs:
                 continue
             elif name in {"build-gpgui-frontend", "build-bsd"} and result == "skipped" and not bsd_matrix_enabled:
                 continue
+            elif name == "build-windows" and result == "skipped" and os.environ["BUILD_WINDOWS"] != "true":
+                continue
             elif result == "skipped":
                 failed.append(f"{name}: {result}")
 
@@ -1086,7 +1327,7 @@ jobs:
       with:
         token: ${{ secrets.GH_PAT }}
         repository: yuezk/GlobalProtect-openconnect
-        ref: ${{ github.event_name == 'workflow_dispatch' && inputs.gp_branch || github.ref }}
+        ref: ${{ needs.validate-inputs.outputs.gp_sha }}
         path: gh-release/gp
         submodules: recursive
 
@@ -1134,8 +1375,64 @@ jobs:
       run: |
         cd gh-release/gp/scripts && ./gh-release.sh "$RELEASE_TAG"
 
+  publish-macos-assets:
+    needs: [build-macos, gh-release]
+    if: >-
+      ${{ !cancelled() &&
+          needs.build-macos.result == 'success' && needs.gh-release.result == 'success' }}
+    permissions:
+      actions: read
+      contents: write
+    uses: ./.github/workflows/publish-macos-assets.yaml
+    with:
+      build_run_id: ${{ github.run_id }}
+      release_tag: ${{ github.event_name == 'workflow_dispatch' && (inputs.channel == 'stable' && inputs.gp_branch || 'snapshot') || github.ref_name }}
+      expected_gui: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_gui || 'nsh' }}
+    secrets: inherit
+
+  publish-windows-snapshot-feed:
+    needs: [validate-inputs, gh-release, publish-macos-assets]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
+          inputs.channel == 'snapshot' && !inputs.build_only && inputs.build_windows &&
+          needs.gh-release.result == 'success' &&
+          (!inputs.build_macos || needs.publish-macos-assets.result == 'success') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-windows-update-feed.yaml
+    with:
+      gpgui_ref: ${{ needs.validate-inputs.outputs.gpgui_sha }}
+      release_tag: snapshot
+      version: ${{ needs.validate-inputs.outputs.version }}
+      channel: snapshot
+      build: ${{ needs.validate-inputs.outputs.build_version }}
+      highlights: Development snapshot.
+    secrets: inherit
+
+  publish-macos-unix-snapshot-feeds:
+    needs: [validate-inputs, gh-release, publish-macos-assets, publish-windows-snapshot-feed]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
+          inputs.channel == 'snapshot' && !inputs.build_only && inputs.build_macos &&
+          needs.gh-release.result == 'success' && needs.publish-macos-assets.result == 'success' &&
+          (!inputs.build_windows || needs.publish-windows-snapshot-feed.result == 'success') }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-update-feeds.yaml
+    with:
+      gpgui_ref: ${{ needs.validate-inputs.outputs.gpgui_sha }}
+      gp_ref: ${{ needs.validate-inputs.outputs.gp_sha }}
+      channel: snapshot
+      release_tag: snapshot
+      archive_name: ${{ format('GPConnect_{0}-snapshot.{1}_arm64.zip', needs.validate-inputs.outputs.version, needs.validate-inputs.outputs.build_version) }}
+      expected_gui: ${{ inputs.macos_gui }}
+      unix_platforms: ${{ (inputs.build_bsd || inputs.build_bsd_arm64) && 'linux,freebsd,openbsd' || 'linux' }}
+      highlights: Development snapshot.
+    secrets: inherit
+
   publish-docker-image:
     needs:
+      - validate-inputs
       - test-gp
       - test-gpgui
       - build-docker-image

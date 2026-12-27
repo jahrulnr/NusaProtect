@@ -29,8 +29,8 @@
         cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
         pname = "globalprotect-openconnect";
         version = cargoToml.workspace.package.version;
-        releaseTag = "v3.1.0";
-        releaseVersion = "3.1.0";
+        releaseTag = "v3.7.1";
+        releaseVersion = "3.7.1";
 
         toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
@@ -55,8 +55,8 @@
         cpu = pkgs.stdenv.hostPlatform.parsed.cpu.name;
 
         gpguiHashes = {
-          x86_64 = "sha256-wk3fCh8IQR9ffp63fL0PWvYO/KTJYktWCY+fr1v9d4Q=";
-          aarch64 = "sha256-N50XA3eBbdUblZz/FdCbGpHrURkmPTgc9SZPn7XD5g8=";
+          x86_64 = "sha256-mY5w91CZp1W70Pjd8lRtxMuON3b6PRLcmWuE4AMd4/s=";
+          aarch64 = "sha256-Xm6QzVFsFJ3JlrHPCiBlJMgpD/5xZT65q/qZVajw4bQ=";
         };
 
         gpguiArchive = pkgs.fetchurl {
@@ -69,9 +69,33 @@
           archive = gpguiArchive;
         };
 
+        nshHashes = {
+          x86_64 = "sha256-qqOtWnR20tDu0n4wRmsxPqjOVR+o8gf8fGWSwZXg/So=";
+          aarch64 = "sha256-GnVauyUobwocDb6LOzdLDeurttpVB6axHracYorTk+Q=";
+        };
+
+        nshArchive = pkgs.fetchurl {
+          url = "https://github.com/yuezk/GlobalProtect-openconnect/releases/download/${releaseTag}/gpgui-nsh_${cpu}.bin.tar.xz";
+          hash = nshHashes.${cpu};
+        };
+
+        installNativeShell = archive: version:
+          let nsh = import ./nix/gui-package.nix {
+            inherit pkgs version;
+            src = archive;
+            binaryName = "gpgui-nsh";
+          };
+          in ''
+            # A direct invocation hands off to gpclient in the enclosing package.
+            makeWrapper ${nsh}/bin/gpgui-nsh "$out/bin/gpgui-nsh" \
+              --set-default GP_CLIENT_BINARY "$out/bin/gpclient"
+            install -Dm644 ${nsh}/share/licenses/gpgui-nsh/ICU4X-LICENSE.txt \
+              "$out/share/licenses/globalprotect-openconnect/ICU4X-LICENSE.txt"
+          '';
+
         binaryHashes = {
-          x86_64 = "sha256-FfyzQyGrWr5og0Ud++lUpzn3M8AmXAvGfV7bhbDYfk0=";
-          aarch64 = "sha256-LCcm0JFF7lsc/txzALorFBSjHad7R4ZBK+mYMnJ7pm8=";
+          x86_64 = "sha256-hP6xdkjblFDqfkHgl8u34vo75Vd0vv7L1Ua+hpqJBC4=";
+          aarch64 = "sha256-czpKkEs0DPQeghSyCaZ6xayRpLBPcWxAicay4qU8PdE=";
         };
 
         binaryArchive = pkgs.fetchurl {
@@ -86,11 +110,59 @@
 
         linuxRuntimeDependencies = with pkgs; [
           glib-networking
-          libayatana-appindicator
           xdg-utils
         ];
 
         runtimeTools = with pkgs; [ coreutils iproute2 systemd procps util-linux nettools xdg-utils ];
+
+        guiRecipe = pkgs.writeText "gp-downloaded-gui.nix" ''
+          { archive, checksum, binaryName }:
+          import ${./nix/gui-package.nix} {
+            pkgs = import ${pkgs.path} {
+              system = "${pkgs.stdenv.hostPlatform.system}";
+              config = {};
+              overlays = [];
+            };
+            inherit binaryName;
+            src = builtins.path {
+              path = builtins.toPath archive;
+              name = "''${binaryName}.tar.xz";
+              recursive = false;
+              sha256 = checksum;
+            };
+            version = "${version}";
+          }
+        '';
+
+        guiInstaller = pkgs.writeShellApplication {
+          name = "gp-gui-installer";
+          runtimeInputs = [ pkgs.nix pkgs.coreutils ];
+          text = ''
+            archive=$1
+            checksum=$2
+            target=$3
+            binary_name=$(basename "$target")
+            case "$binary_name" in
+              gpgui|gpgui-nsh) ;;
+              *) echo "Unsupported GUI executable" >&2; exit 1 ;;
+            esac
+            directory=$(dirname "$target")
+            root="$directory/nix-gui/$binary_name"
+            mkdir -p "$directory/nix-gui"
+            nix-build ${guiRecipe} --out-link "$root" --no-build-output \
+              --argstr archive "$archive" --argstr checksum "$checksum" \
+              --argstr binaryName "$binary_name"
+            temporary=$(mktemp -d "$directory/.gui-link.XXXXXX")
+            trap 'rm -rf "$temporary"' EXIT
+            ln -s "$root/bin/$binary_name" "$temporary/$binary_name"
+            mv -Tf "$temporary/$binary_name" "$target"
+          '';
+        };
+
+        installGuiInstaller = lib.optionalString pkgs.stdenv.isLinux ''
+          install -Dm755 ${guiInstaller}/bin/gp-gui-installer \
+            "$out/libexec/gpclient/gp-gui-installer"
+        '';
 
         nativeRuntimeWrapping = lib.optionalString pkgs.stdenv.isLinux ''
           gappsWrapperArgs+=(
@@ -118,7 +190,6 @@
           [
             libxml2
             zlib
-            openssl
             lz4
             gnutls
             p11-kit
@@ -132,7 +203,6 @@
             webkitgtk_4_1
             glib-networking
             libsecret
-            libayatana-appindicator
           ];
 
         installNixosPolkitRule = ''
@@ -151,8 +221,9 @@
           EOF
         '';
 
-        fromSource = lib.makeOverridable ({ gui ? gpgui }: naersk'.buildPackage {
+        fromSource = lib.makeOverridable ({ gui ? gpgui, nativeShellArchive ? nshArchive }: naersk'.buildPackage {
           inherit pname version;
+          SNAPSHOT = lib.boolToString (releaseTag == "snapshot");
           src = assert lib.assertMsg
             (builtins.pathExists (src + "/crates/openconnect/deps/openconnect/configure.ac")
               && builtins.pathExists (src + "/crates/openconnect/deps/libxml2/configure.ac"))
@@ -197,12 +268,14 @@
           runtimeDependencies = lib.optionals pkgs.stdenv.isLinux linuxRuntimeDependencies;
 
           preFixup = nativeRuntimeWrapping;
+          postFixup = lib.optionalString pkgs.stdenv.isLinux (installNativeShell nativeShellArchive version);
 
           postInstall = ''
             make install PREFIX="$out" ${lib.optionalString pkgs.stdenv.isLinux ''GPGUI_BINARY="${gui}/gpgui"''}
           ''
           + lib.optionalString pkgs.stdenv.isLinux ''
             ${installNixosPolkitRule}
+            ${installGuiInstaller}
           ''
           + ''
             ${rewriteVpncScriptToolPaths}
@@ -211,6 +284,7 @@
 
         prebuilt = lib.makeOverridable ({
           binaries ? binaryPackage,
+          nativeShellArchive ? nshArchive,
           gui ? gpgui,
           version ? releaseVersion,
         }: pkgs.stdenv.mkDerivation {
@@ -227,6 +301,7 @@
           buildInputs = linuxBuildInputs;
           runtimeDependencies = linuxRuntimeDependencies;
           preFixup = nativeRuntimeWrapping;
+          postFixup = installNativeShell nativeShellArchive version;
 
           installPhase = ''
             runHook preInstall
@@ -240,11 +315,14 @@
               cp -r artifacts/usr/lib $out/lib
             fi
 
+            # The Native Shell archive gets its own GTK4 wrapper in postFixup.
+            rm -f "$out/bin/gpgui-nsh"
             install -Dm755 ${gui}/gpgui $out/bin/gpgui
 
             ${rewriteVpncScriptToolPaths}
             sh ${./scripts/relocate-install-paths.sh} "$out" /usr "$out"
             ${installNixosPolkitRule}
+            ${installGuiInstaller}
 
             runHook postInstall
           '';
@@ -281,7 +359,6 @@
 
           config = lib.mkIf cfg.enable {
             environment.systemPackages = [ cfg.package ];
-            services.ayatana-indicators.enable = lib.mkDefault true;
             security.polkit = {
               enable = true;
             } // lib.optionalAttrs (options.security.polkit ? enablePkexecWrapper) {

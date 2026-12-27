@@ -5,7 +5,7 @@ use specta::Type;
 
 use crate::{
   gateway::Gateway,
-  session::{GatewayFailureSummary, GatewaySessionSummary, SessionInfo},
+  session::{GatewaySessionSummary, SessionInfo, desktop::GatewayFailureSummary},
 };
 
 #[derive(Debug, Deserialize, Serialize, Type, Clone)]
@@ -105,6 +105,10 @@ impl ConnectInfo {
   pub fn gateway(&self) -> &Gateway {
     &self.gateway
   }
+
+  pub fn gateways(&self) -> &[Gateway] {
+    &self.gateways
+  }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -112,6 +116,11 @@ impl ConnectInfo {
 pub enum VpnState {
   ReconnectRequired(Box<ReconnectRequest>),
   Disconnected,
+  UnexpectedDisconnect {
+    attempt: u64,
+    owner: uuid::Uuid,
+    reason: Option<String>,
+  },
   Failed(String),
   Connecting(Box<ConnectInfo>),
   Connected(Box<ConnectedInfo>),

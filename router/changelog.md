@@ -1,5 +1,138 @@
 # Changelog
 
+## 3.8.0
+
+### Added
+
+- Start GP Connect automatically at login, with the option to keep the main window hidden.
+- Remember usernames separately for each VPN portal and gateway.
+- Include Bitdefender GravityZone version information in HIP reports on Linux and Windows.
+- On Linux, FreeBSD, and OpenBSD, choose **Use alternate storage** in the **Reset State** dialog if secure storage prevents GP Connect from starting. Resetting clears local settings.
+
+### Improved
+
+- Keep the VPN connected if secure storage becomes temporarily unavailable while the license is still authorized.
+- Keep Local Proxy connected even when the full route list is too large to show in connection details.
+
+### Fixed
+
+- Prevent HTTPS and SSH connections from stalling on some AES-GCM VPNs when MTU is set to Auto.
+- Bring the main window and Settings to the front on X11 even when `wmctrl` is missing.
+- Make the macOS menu bar icon respond to clicks again after you hide and show it.
+- On Windows, apply the VPN’s DNS servers when all DNS traffic goes through the VPN and restore the previous settings on disconnect.
+- Prevent `gpclient` from reusing another account’s saved credentials when you specify a username.
+
+## 3.7.1
+
+### Added
+
+- Show a desktop notification on Windows, Linux, FreeBSD, and OpenBSD when the VPN disconnects unexpectedly and automatic reconnect fails.
+
+### Fixed
+
+- Make the Native Shell Close button visible in light mode and give it a consistent appearance across Linux themes.
+- Allow turning off Compatibility Graphics in the Tauri interface.
+
+## 3.7.0
+
+- Linux now opens Native Shell by default on supported systems, including Alpine. Upgrades keep your saved interface choice.
+- To choose an interface after quitting GP Connect, run `gpclient launch-gui --interface tauri` or `gpclient launch-gui --interface nsh`.
+- Linux packages include both Native Shell and Tauri so you can switch interfaces without a separate download.
+- The README now documents source and prebuilt installation from the Gentoo overlay.
+- Source builds with `BUILD_WEBVIEW_AUTH=0` disable embedded browser sign-in in both `gpclient` and `gpauth`.
+
+## 3.6.0
+
+- Added command-line VPN connections on Windows x64 and ARM64.
+- Added support for Windows 10 1809 and Windows Server 2019 with Desktop Experience.
+- Improved light and dark theme contrast and fixed the tray icon on older Windows versions.
+- Simplified log access and feedback in Diagnostics.
+
+## 3.5.0
+
+### Added
+
+- Added Windows x64 and ARM64 support, with signed installers, built-in browser sign-in, desktop notifications, and in-app updates.
+- Added a Windows system tray flyout, native HIP reports, and background Windows Update checks.
+- Added a Compatibility Graphics option on Linux for display problems.
+
+### Improved
+
+- Refined Windows settings, controls, icons, and window behavior.
+- Made HIP Preview faster on Windows and polished connection details across platforms.
+
+### Fixed
+
+- Fixed Windows keyboard activation, menu dismissal, dropdown feedback, and scrollbars.
+- Restored focus to GP Connect after browser sign-in on Windows.
+- Improved recovery from temporary sign-in and license verification failures.
+- Corrected native HIP host information on Windows, macOS, Linux, and BSD.
+- Kept sensitive authentication and tunnel data out of debug logs.
+- Removed unnecessary Linux and FreeBSD package dependencies.
+
+## 3.4.0
+
+### Added
+
+- Added gateway selection and switching directly from the system tray or macOS menu bar.
+
+### Improved
+
+- Added a Retry Activation action to recover from temporary license activation failures without re-entering the key.
+- Made sign-in prompts and connection errors visible when connecting or switching gateways from the tray.
+
+### Fixed
+
+- Fixed a Native Shell crash after license activation.
+- Fixed the macOS Tauri interface opening unexpectedly after signing in from the tray while the main window was hidden.
+- Fixed the Native Shell update button text becoming unreadable when pressed.
+- Fixed Linux Nix builds using unavailable WebKitGTK dependencies.
+
+## 3.3.1
+
+### Improved
+
+- Made client certificate errors clearer and added more detail to gateway sign-in logs.
+
+### Fixed
+
+- Restored support for client certificates with private extensions and legacy RC4-encrypted PKCS#12 files.
+- Fixed certificate chain selection for PKCS#12 files containing multiple possible issuers.
+- Fixed certificate validation and recovery guidance in both desktop interfaces.
+- Fixed Native Shell Settings windows failing to activate from the macOS menu or reopening on the wrong page.
+- Fixed keyboard navigation and Escape handling in the macOS Native Shell interface.
+- Fixed AUR package builds and dependency metadata.
+
+## 3.3.0
+
+### Added
+
+- Added Native Shell, a new desktop interface for macOS and Linux. macOS builds now use it by default.
+- Added an Interface setting on Linux to switch between Tauri and Native Shell.
+- Added tray icon appearance options for light and dark desktop panels on Linux, FreeBSD, and OpenBSD.
+- Added in-app feature highlights, with a setting to turn them off.
+
+### Improved
+
+- Made System VPN and Local Proxy modes selectable directly from the main window.
+- Refined connection details, saved-server selection, keyboard navigation, and dialog appearance.
+- Removed the need for OpenSSL compatibility configuration and external OpenSSL conversion tools.
+
+### Fixed
+
+- Fixed macOS VPN DNS configuration and cleanup, including split-tunnel connections.
+- Fixed background CLI reconnections failing after the initial connection.
+- Fixed server addresses losing custom ports when pasted as URLs.
+- Fixed gateway login address handling for servers with explicit ports.
+- Fixed browser sign-in registration when desktop-specific settings override the callback handler on Linux, FreeBSD, or OpenBSD.
+- Fixed Okta FastPass failing to open Okta Verify from the embedded sign-in window on Linux, FreeBSD, and OpenBSD.
+- Fixed supplied server certificate pins not being enforced during tunnel setup.
+- Fixed delayed clicks activating a different control after a Native Shell view changed.
+
+### Command-line notes
+
+- Deprecated `--fix-openssl` on Linux, FreeBSD, and OpenBSD. Existing commands still accept it, but it has no effect.
+
 ## 3.2.0
 
 ### Added
@@ -18,6 +151,7 @@
 - Fixed VPN shutdown waiting too long when a gateway stops responding to logout.
 - Fixed segmented controls sometimes losing the selected option when clicked.
 - Fixed app shortcuts failing to open with some Linux and BSD desktop launchers.
+- Fixed invisible desktop icons on systems using older versions of librsvg.
 
 ## 3.1.0
 

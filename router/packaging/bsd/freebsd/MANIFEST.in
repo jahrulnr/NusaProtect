@@ -23,8 +23,8 @@ deps: {
     origin: "security/gnutls"
     version: "*"
   }
-  "libayatana-appindicator": {
-    origin: "devel/libayatana-appindicator"
+  "liblz4": {
+    origin: "archivers/liblz4"
     version: "*"
   }
   "libxml2": {

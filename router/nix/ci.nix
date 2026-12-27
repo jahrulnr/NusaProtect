@@ -18,9 +18,13 @@ let
     '';
   binaries = unpack "gp-ci-binaries" "GP_BINARY_ARCHIVE";
   gui = unpack "gp-ci-gui" "GP_GUI_ARCHIVE";
-  sourcePackage = gp.packages.${system}.fromSource.override { inherit gui; };
+  nativeShellArchive = builtins.path {
+    path = builtins.toPath (builtins.getEnv "GP_NSH_ARCHIVE");
+    name = "gpgui-nsh.tar.xz";
+  };
+  sourcePackage = gp.packages.${system}.fromSource.override { inherit gui nativeShellArchive; };
   prebuiltInputs = {
-    inherit binaries gui;
+    inherit binaries gui nativeShellArchive;
     version = sourcePackage.version;
   };
   prebuiltPackage = gp.packages.${system}.prebuilt.override prebuiltInputs;
@@ -43,7 +47,6 @@ in {
   prebuilt = assert prebuiltPackage.version == sourcePackage.version; prebuiltPackage;
   module = assert modulePackage.version == sourcePackage.version;
     assert builtins.elem modulePackage hostSystem.config.environment.systemPackages;
-    assert hostSystem.config.services.ayatana-indicators.enable;
     assert hostSystem.config.security.polkit.enable;
     assert hostSystem.config.security.wrappers.pkexec.enable;
     assert hostSystem.config.security.wrappers.pkexec.setuid;
@@ -51,6 +54,11 @@ in {
   runtime-source = import ./tests/native-runtime.nix {
     inherit pkgs;
     package = sourcePackage;
+    module = gp.nixosModules.default;
+  };
+  graphical-prebuilt = import ./tests/desktop-interfaces.nix {
+    inherit pkgs;
+    package = prebuiltPackage;
     module = gp.nixosModules.default;
   };
   runtime-prebuilt = import ./tests/native-runtime.nix {

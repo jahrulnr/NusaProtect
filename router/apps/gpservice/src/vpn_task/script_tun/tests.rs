@@ -1,6 +1,8 @@
 use super::*;
+use gpapi::script_tun::{Bootstrap, ScriptTunRequest};
 use openconnect::{VpnSessionInfo, tunnel::Configuration};
 use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
 
 // A generic consumer, with no proxy settings or private worker protocol.
 struct Consumer {
@@ -23,16 +25,26 @@ impl Consumer {
       launch_id: uuid::Uuid::new_v4(),
     };
     let cancel = CancellationToken::new();
-    let task = tokio::spawn(supervise(
-      identity,
-      PreparedScriptTun {
-        control,
+    let stopped = cancel.clone();
+    let task = tokio::spawn(async move {
+      let mut prepared = PreparedScriptTun {
+        control: Some(control),
         bootstrap: Bootstrap::new(b"consumer bootstrap").unwrap(),
-      },
-      observations,
-      cancel.clone(),
-      events,
-    ));
+      };
+      let channel = prepared.connect().await?;
+      let mut control = ConsumerControl::new(channel);
+      let result = supervise(
+        identity,
+        &mut control,
+        prepared.bootstrap,
+        observations,
+        stopped,
+        events,
+      )
+      .await;
+      control.stop().await;
+      result
+    });
     Self {
       control: UnixStream::from_std(child).unwrap(),
       native,
@@ -55,9 +67,12 @@ impl Consumer {
       .unwrap()
   }
   async fn configure(&mut self) {
+    self.configure_with(configuration()).await;
+  }
+  async fn configure_with(&mut self, config: Configuration) {
     self
       .native
-      .send(Native::Event(Event::Configuration(Some(configuration()))))
+      .send(Native::Event(Event::Configuration(Some(config))))
       .await
       .unwrap();
     let Message::Configure {
@@ -74,7 +89,10 @@ impl Consumer {
     assert_eq!(bootstrap.decode().unwrap(), b"consumer bootstrap");
   }
   async fn activate(&mut self) {
-    self.configure().await;
+    self.activate_with(configuration()).await;
+  }
+  async fn activate_with(&mut self, config: Configuration) {
+    self.configure_with(config).await;
     self
       .native
       .send(Native::Established(VpnSessionInfo::default()))
@@ -107,6 +125,31 @@ fn configuration() -> Configuration {
     mtu: Some(1400),
     ..Default::default()
   }
+}
+
+#[tokio::test]
+async fn omitted_routes_do_not_prevent_activation() {
+  let mut consumer = Consumer::new();
+  let mut config = configuration();
+  config.included_routes.total_count = 2000;
+  config.included_routes.items = vec!["10.0.0.0/8".into(); 1200];
+  config.included_routes.truncated = true;
+  config.truncated = true;
+  consumer.activate_with(config).await;
+}
+
+#[test]
+fn incomplete_addresses_dns_or_search_domains_prevent_startup() {
+  let mut config = configuration();
+  config.truncated = true;
+  config.addresses_truncated = true;
+  assert!(observed_network(config.clone()).is_err());
+  config.addresses_truncated = false;
+  config.dns.truncated = true;
+  assert!(observed_network(config.clone()).is_err());
+  config.dns.truncated = false;
+  config.search_domains.truncated = true;
+  assert!(observed_network(config).is_err());
 }
 
 #[tokio::test]
@@ -290,4 +333,37 @@ async fn reconnect_during_activation_returns_clear_error_without_connected() {
       .contains("during script-tun activation")
   );
   assert!(consumer.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn supervision_completion_keeps_consumer_alive_until_owner_stops_it() {
+  let (channel, mut peer) = UnixStream::pair().unwrap();
+  let mut control = ConsumerControl::new(channel);
+  let (_native, observations) = mpsc::channel(1);
+  let (events, _notifications) = mpsc::channel(1);
+  let cancellation = CancellationToken::new();
+  cancellation.cancel();
+  supervise(
+    Identity {
+      service_instance: uuid::Uuid::new_v4(),
+      attempt: 1,
+      launch_id: uuid::Uuid::new_v4(),
+    },
+    &mut control,
+    Bootstrap::default(),
+    observations,
+    cancellation,
+    events,
+  )
+  .await
+  .unwrap();
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), receive(&mut peer))
+      .await
+      .is_err()
+  );
+  control.stop().await;
+  assert!(matches!(receive(&mut peer).await.unwrap(), Message::Stop));
+  drop(control);
+  assert!(receive(&mut peer).await.is_err());
 }

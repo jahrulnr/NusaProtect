@@ -101,7 +101,7 @@ fn sibling_binary(binary_name: &str) -> Option<PathBuf> {
 fn sibling_binary_for_executable(executable: &Path, binary_name: &str) -> Option<PathBuf> {
   let executable = executable.canonicalize().ok()?;
   let bin_dir = executable.parent()?;
-  let binary = bin_dir.join(binary_name);
+  let binary = bin_dir.join(format!("{binary_name}{}", std::env::consts::EXE_SUFFIX));
   if is_file(&binary) {
     return Some(binary);
   }
@@ -150,10 +150,10 @@ mod tests {
   fn desktop_resolves_helpers_in_the_actual_app_bundle_layout() {
     assert_eq!(
       macos::helper_path(
-        Path::new("/Applications/GP Connect.app/Contents/MacOS/npgui"),
+        Path::new("/Applications/NusaProtect.app/Contents/MacOS/npgui"),
         "npclient"
       ),
-      Some(PathBuf::from("/Applications/GP Connect.app/Contents/Helpers/npclient"))
+      Some(PathBuf::from("/Applications/NusaProtect.app/Contents/Helpers/npclient"))
     );
     assert!(macos::helper_path(Path::new("/usr/local/bin/npgui"), "npclient").is_none());
     assert!(macos::helper_path(Path::new("/tmp/Contents/MacOS/npgui"), "npclient").is_none());
@@ -163,7 +163,7 @@ mod tests {
   #[cfg(unix)]
   fn symlinked_executable_resolves_its_bundle_paths() {
     let directory = tempfile::tempdir().unwrap();
-    let helpers = directory.path().join("GP Connect.app/Contents/Helpers");
+    let helpers = directory.path().join("NusaProtect.app/Contents/Helpers");
     let bin = directory.path().join("bin");
     std::fs::create_dir_all(&helpers).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
