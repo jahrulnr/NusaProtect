@@ -114,11 +114,15 @@ npclient disconnect                # disconnect the active session
 npclient diagnostics               # collect diagnostics for a bug report
 ```
 
-### Old servers
+### Certificates and old servers
 
-NusaProtect needs TLS 1.2 or later with current ciphers to sign in. Portals that only offer older versions are refused; `--fix-openssl`, which earlier versions had for them, no longer does anything.
+NusaProtect checks one certificate: that of the portal and of the gateway. Websites that you open through the VPN are between your browser and the site, so internal sites with self-signed certificates behave as they always did.
 
-The certificate of the portal and of the gateway must be trusted by the computer. If your company uses its own certificate authority, install it for the whole system and not only for your user, because the service checks it too.
+- **A company certificate authority** works when it is in the computer's own store. Installing it only for your user is not enough, because the service checks it too.
+- **A self-signed portal or gateway** works when its certificate is in that store, names the server as a subject alternative name and is not marked as an authority (`CA:FALSE`).
+- **Encryption** has to be TLS 1.3, or TLS 1.2 with ECDHE and AES-GCM or ChaCha20. Version 0.1.3 on Linux still accepted TLS 1.2 with RSA key exchange, DHE or AES-CBC. `--fix-openssl`, which earlier versions had for older servers, no longer does anything.
+
+When a server is refused, the message names it and says what is wrong. On the command line, `npclient --ignore-tls-errors` connects despite a problem with the certificate. Anyone between you and the server can then read your password, so use it only to find out what is wrong.
 
 ### How the split tunnel works
 

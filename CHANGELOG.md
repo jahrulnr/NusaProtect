@@ -19,7 +19,8 @@ version and is not this package version.
 - Password sign-in at gateways, and multi-factor codes.
 - A text size setting, and a search in Settings.
 - The service log and the app explain errors in plain words, with the
-  technical details one click away.
+  technical details one click away. A certificate error names the server and
+  says what is wrong with it.
 
 ### Changed
 
@@ -36,8 +37,11 @@ version and is not this package version.
   `@types/node` 26.6.6 → 26.6.11. MUI and Emotion are gone. The app now
   needs Rust 1.92 to build.
 - `router/` is synced with GlobalProtect-openconnect 3.8.0. Sign-in now uses
-  rustls instead of OpenSSL: portals that only offer TLS 1.0 or 1.1 are
-  refused, and `--fix-openssl` no longer does anything. The SSL/TLS page in
+  rustls instead of OpenSSL, which is stricter on Linux: servers that only
+  offer TLS 1.2 with RSA key exchange, DHE or AES-CBC are refused, and so are
+  certificates with only a common name, certificates of an authority used by
+  the server itself, and P-521 keys. The README says what works.
+  `--fix-openssl` no longer does anything. The SSL/TLS page in
   Settings is gone with it.
 
 ### Fixed
