@@ -305,6 +305,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     def server_bind(self):
         # Without the name lookup of HTTPServer, which can take half a minute.
         socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
 
     def log(self, event, **details):
         line = json.dumps({"at": round(time.time(), 3), "event": event, **details})

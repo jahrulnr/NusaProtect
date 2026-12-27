@@ -13,6 +13,7 @@ import http.server
 import os
 import pathlib
 import platform
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -110,6 +111,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     reached = False
 
+    def server_bind(self):
+        # Without the name lookup of HTTPServer, which can take half a minute.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
     def handle_error(self, *_):
         pass
 
@@ -142,10 +148,15 @@ def try_client(client, folder, chain, trusted, limits):
     return server.reached, output
 
 
+def serial(folder, name):
+    done = subprocess.run(["openssl", "x509", "-noout", "-serial", "-in", f"{name}.crt"], cwd=folder, capture_output=True, text=True, check=True)
+    return done.stdout.strip().partition("=")[2]
+
+
 def store(folder, trusted, install):
     file = str(folder / f"{trusted}.crt")
     if platform.system() == "Windows":
-        verb = ["-addstore", "Root", file] if install else ["-delstore", "Root", "Test"]
+        verb = ["-addstore", "Root", file] if install else ["-delstore", "Root", serial(folder, trusted)]
         subprocess.run(["certutil", *verb], check=False, capture_output=True)
     elif platform.system() == "Darwin":
         keychain = "/Library/Keychains/System.keychain"
