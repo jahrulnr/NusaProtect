@@ -407,7 +407,6 @@ fn first_key_selection_controls_password_prompt_and_ignores_later_keys() {
 
 #[test]
 fn prepared_pem_round_trip_retains_snapshot_and_private_file_lifecycle() {
-  use std::os::unix::fs::PermissionsExt;
   use zeroize::Zeroizing;
   let directory = tempfile::tempdir().unwrap();
   let source = directory.path().join("identity.pem");
@@ -433,7 +432,9 @@ fn prepared_pem_round_trip_retains_snapshot_and_private_file_lifecycle() {
   let files = clone.write_files(Some(directory.path())).unwrap();
   let certificate = PathBuf::from(files.certificate());
   let key = PathBuf::from(files.key().unwrap());
+  #[cfg(unix)]
   for path in [&certificate, &key] {
+    use std::os::unix::fs::PermissionsExt;
     assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
   }
   assert_eq!(fs::read(&certificate).unwrap(), clone.certificate_data());
