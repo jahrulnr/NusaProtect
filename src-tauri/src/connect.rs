@@ -1,452 +1,685 @@
-use std::{sync::Arc, time::Duration};
-
+//! One connection attempt: portal, sign-in, gateway, then hand over to the
+//! service. Questions for the user are asked where they come up.
 use gpapi::{
-  credential::{Credential, PasswordCredential},
-  gateway::{Gateway, GatewayLogin, GatewayLoginClient},
-  gp_params::GpParams,
-  hip::HipSource,
-  os_profile::{ClientOs, OsProfile},
-  portal::{PortalConfig, Prelogin, PreloginOptions, prelogin, retrieve_config},
-  process::auth_launcher::SamlAuthLauncher,
-  service::{request::ConnectRequest, vpn_state::ConnectInfo},
-  session::{AuthenticatedGateway, ConnectionPlan},
+    credential::{AuthCookieCredential, Credential, PasswordCredential},
+    gateway::{Gateway, GatewayLogin, GatewayLoginClient},
+    gp_params::GpParams,
+    hip::HipSource,
+    os_profile::{ClientOs, HostIdentity, OsProfile},
+    portal::{PortalConfig, Prelogin, PreloginOptions, discovery::discover, prelogin},
+    process::auth_launcher::SamlAuthLauncher,
+    service::{
+        request::{ConnectRequest, DisconnectRequest, WsRequest},
+        vpn_state::{ConnectInfo, VpnState},
+    },
+    session::{
+        GatewayAuthentication,
+        desktop::{AuthenticatedGateway, ConnectionPlan},
+    },
 };
 use log::info;
-use serde::Serialize;
-use tauri::{AppHandle, Emitter};
-use tokio::sync::{Mutex, oneshot};
-use tokio_util::sync::CancellationToken;
+use serde::Deserialize;
+use std::{path::PathBuf, time::Duration};
+use zeroize::Zeroizing;
 
-/// Resolves the gateway to connect to; asks the user via a `choose-gateway`
-/// event when the portal offers more than one.
-pub struct GatewayPick {
-  pending: Arc<Mutex<Option<oneshot::Sender<String>>>>,
+use crate::{
+    error::{ApiError, ApiResult, ErrorKind},
+    split_tunnel::SplitSettings,
+    state::{Answer, AppState, Attempt, Prompt, Step},
+};
+
+/// The connection settings, as the window keeps them. Empty text means
+/// "not set".
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConnectOptions {
+    pub reuse_session: bool,
+    pub external_browser: bool,
+    pub hidpi: bool,
+    pub certificate: Option<String>,
+    pub client_key: Option<String>,
+    pub key_password: Option<String>,
+    pub client_os: Option<String>,
+    pub os_version: Option<String>,
+    pub client_version: Option<String>,
+    pub user_agent: Option<String>,
+    #[serde(flatten)]
+    pub split: SplitSettings,
+    pub disable_ipv6: bool,
+    pub no_dtls: bool,
+    pub reconnect_timeout: Option<u32>,
+    pub mtu: Option<u32>,
+    pub hip_report: bool,
+    pub hip_script: Option<String>,
 }
 
-impl GatewayPick {
-  pub fn new(pending: Arc<Mutex<Option<oneshot::Sender<String>>>>) -> Self {
-    Self { pending }
-  }
+fn set(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
 
-  /// `choice` is a preferred gateway name; falls back to the interactive picker.
-  async fn pick(
-    &self,
-    choice: Option<&str>,
-    portal_config: &PortalConfig,
-    gateways: &[&Gateway],
-    app: &AppHandle,
-  ) -> anyhow::Result<Gateway> {
-    if let Some(g) = choice {
-      if let Some(gw) = portal_config.find_gateway(g) {
-        return Ok(gw.clone());
-      }
+impl ConnectOptions {
+    fn client_os(&self) -> ClientOs {
+        match set(&self.client_os) {
+            Some("windows") => ClientOs::Windows,
+            Some("macos") => ClientOs::Mac,
+            Some("linux") => ClientOs::Linux,
+            _ if cfg!(windows) => ClientOs::Windows,
+            _ if cfg!(target_os = "macos") => ClientOs::Mac,
+            _ => ClientOs::Linux,
+        }
     }
-    if gateways.len() == 1 {
-      return Ok(gateways[0].clone());
+
+    /// `identity` comes from the service, which can read more than this user can.
+    async fn os_profile(&self, identity: Option<HostIdentity>) -> ApiResult<OsProfile> {
+        let mut builder = OsProfile::builder(self.client_os());
+        if let Some(identity) = identity {
+            builder = builder.host_identity(identity);
+        }
+        if let Some(version) = set(&self.os_version) {
+            builder = builder.os_version(version);
+        }
+        if let Some(agent) = set(&self.user_agent) {
+            builder = builder.user_agent(agent);
+        }
+        if let Some(version) = set(&self.client_version) {
+            builder = builder.client_version(version);
+        }
+        tokio::task::spawn_blocking(move || {
+            gpapi::os_profile::desktop::collect_profile(builder, None)
+        })
+        .await
+        .map_err(|error| ApiError::new(ErrorKind::Other, error.to_string()))
     }
 
-    let list: Vec<Gateway> = gateways.iter().map(|g| (*g).clone()).collect();
-    let (tx, rx) = oneshot::channel();
-    *self.pending.lock().await = Some(tx);
-    let _ = app.emit("choose-gateway", &list);
-    let result = tokio::time::timeout(Duration::from_secs(300), rx).await;
-    *self.pending.lock().await = None;
-
-    match result {
-      // Empty string = "auto" → first gateway in priority order
-      Ok(Ok(name)) if name.is_empty() => Ok(gateways[0].clone()),
-      Ok(Ok(name)) => portal_config
-        .find_gateway(&name)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("Gateway not found: {}", name)),
-      _ => anyhow::bail!("Gateway selection cancelled"),
+    fn params(&self, profile: OsProfile) -> GpParams {
+        let mut builder = GpParams::builder(profile);
+        builder
+            .certificate(set(&self.certificate).map(str::to_owned))
+            .sslkey(set(&self.client_key).map(str::to_owned))
+            .key_password(
+                self.key_password
+                    .clone()
+                    .filter(|password| !password.is_empty()),
+            );
+        builder.build()
     }
-  }
-}
 
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum PreloginInfo {
-  Saml,
-  Standard {
-    auth_message: String,
-    label_username: String,
-    label_password: String,
-  },
-}
-
-#[derive(Debug, Clone)]
-pub struct CertConfig {
-  pub certificate: Option<String>,
-  pub sslkey: Option<String>,
-  pub key_password: Option<String>,
-}
-
-/// OS spoof profile from settings; empty strings = use OS defaults.
-#[derive(Debug, Clone)]
-pub struct OsProfileConfig {
-  pub client_os: Option<String>,
-  pub os_version: Option<String>,
-  pub client_version: Option<String>,
-  pub user_agent: Option<String>,
-}
-
-impl OsProfileConfig {
-  fn to_os_profile(&self) -> OsProfile {
-    let client_os = match self.client_os.as_deref() {
-      Some("windows") => ClientOs::Windows,
-      Some("macos") => ClientOs::Mac,
-      _ => ClientOs::Linux,
-    };
-    let mut builder = OsProfile::builder(client_os);
-    if let Some(v) = self.os_version.as_deref().filter(|v| !v.is_empty()) {
-      builder = builder.os_version(v);
+    fn hip_source(&self) -> HipSource {
+        match set(&self.hip_script) {
+            _ if !self.hip_report => HipSource::Disabled,
+            // The Windows and macOS services run no scripts that a user can edit.
+            Some(path) if cfg!(target_os = "linux") => HipSource::UserScript { path: path.into() },
+            _ => HipSource::Generated,
+        }
     }
-    if let Some(v) = self.user_agent.as_deref().filter(|v| !v.is_empty()) {
-      builder = builder.user_agent(v);
-    }
-    // client_version is not filtered by the builder — guard empty here.
-    if let Some(v) = self.client_version.as_deref().filter(|v| !v.trim().is_empty()) {
-      builder = builder.client_version(v);
-    }
-    builder.build()
-  }
 }
 
-#[derive(Debug, Clone)]
-pub struct TunnelConfig {
-  pub disable_ipv6: bool,
-  pub no_dtls: bool,
-  pub vpnc_script: Option<String>,
-  pub reconnect_timeout: u32,
-  pub mtu: u32,
-  pub hip_source: HipSource,
-}
-
-/// Auth artifacts kept after a successful connect so the user can switch
-/// gateways without going through authentication again.
+/// Kept after a successful sign-in, so switching gateways and connecting again
+/// ask for nothing. Never holds the password.
 #[derive(Clone)]
 pub struct CachedAuth {
-  pub portal: String,
-  pub region: String,
-  pub cred: Credential,
-  pub cert: CertConfig,
-  pub tunnel: TunnelConfig,
-  pub profile: OsProfileConfig,
+    portal: String,
+    region: String,
+    credential: AuthCookieCredential,
+    options: ConnectOptions,
 }
 
-/// Settings-derived options shared by the SAML and password connect flows.
-pub struct ConnectOpts {
-  pub cert: CertConfig,
-  pub tunnel: TunnelConfig,
-  pub profile: OsProfileConfig,
+/// Everything that stays the same during one attempt.
+struct Flow<'a> {
+    state: &'a AppState,
+    attempt: &'a Attempt,
+    options: ConnectOptions,
+    params: GpParams,
+    clean: bool,
 }
 
-/// Browser/auth-launcher knobs for the SAML flow.
-pub struct SamlOpts {
-  pub browser: Option<String>,
-  pub auth_executable: Option<String>,
-  pub clean: bool,
-  pub default_browser: bool,
-  pub hidpi: bool,
+struct SignedIn {
+    config: PortalConfig,
+    cookie: AuthCookieCredential,
+    password: Option<PasswordCredential>,
 }
 
-/// Per-invocation flow plumbing: app handle, gateway picker, cancellation.
-pub struct FlowCtx<'a> {
-  pub app: &'a AppHandle,
-  pub pick: GatewayPick,
-  pub cancellation: &'a CancellationToken,
-}
+pub async fn connect(
+    state: &AppState,
+    attempt: &Attempt,
+    portal: &str,
+    gateway: Option<&str>,
+    options: ConnectOptions,
+) -> ApiResult<()> {
+    // Without the service a sign-in would be wasted.
+    state.client()?;
+    // Bad settings are cheaper to report before the user signs in.
+    options
+        .split
+        .validate()
+        .map_err(|error| ApiError::new(ErrorKind::Settings, error))?;
 
-fn build_gp_params(cert: &CertConfig, profile_cfg: &OsProfileConfig) -> GpParams {
-  let profile = profile_cfg.to_os_profile();
-  let mut builder = GpParams::builder(profile);
-  builder
-    .certificate(cert.certificate.clone())
-    .sslkey(cert.sslkey.clone())
-    .key_password(cert.key_password.clone());
-  builder.build()
-}
-
-pub async fn get_prelogin(portal: &str, cert: CertConfig, profile: OsProfileConfig) -> anyhow::Result<PreloginInfo> {
-  let gp_params = build_gp_params(&cert, &profile);
-  let result = prelogin(portal, &gp_params, PreloginOptions::default()).await?;
-
-  let info = match result {
-    Prelogin::Saml(_) => PreloginInfo::Saml,
-    Prelogin::Standard(p) => PreloginInfo::Standard {
-      auth_message: p.auth_message().to_owned(),
-      label_username: p.label_username().to_owned(),
-      label_password: p.label_password().to_owned(),
-    },
-  };
-
-  Ok(info)
-}
-
-async fn gateway_auth(
-  gateway: &str,
-  cred: &Credential,
-  gp_params: GpParams,
-  cancellation: &CancellationToken,
-) -> anyhow::Result<gpapi::session::GatewayAuthentication> {
-  let mut client = GatewayLoginClient::new(gateway, gp_params)?;
-  match client.login(cred, None, cancellation).await? {
-    GatewayLogin::Authenticated(authentication) => Ok(authentication),
-    GatewayLogin::Mfa(_, _) => {
-      anyhow::bail!("MFA is not supported in the GUI yet. Please use the CLI: gpclient connect")
+    let clean = state.take_clean() || !options.reuse_session;
+    if !clean {
+        if let Some(cached) = state
+            .cached_auth()
+            .filter(|cached| cached.portal.eq_ignore_ascii_case(portal))
+        {
+            match reconnect(state, attempt, cached, gateway, options.clone()).await {
+                // Only a refused session is worth a new sign-in. Without a network
+                // that would fail as well, and say less about why.
+                Err(error) if error.kind == ErrorKind::SignIn => {
+                    info!("The saved session was not accepted ({error}); signing in again");
+                    state.cache_auth(None);
+                }
+                result => return result,
+            }
+        }
     }
-  }
+
+    let flow = Flow::new(state, attempt, options, clean).await?;
+    attempt.step(Step::Contacting);
+    let options =
+        PreloginOptions::default().external_browser_requested(flow.options.external_browser);
+    let prelogin = flow
+        .cancellable(prelogin(portal, &flow.params, options))
+        .await
+        .map_err(|error| error.or(ErrorKind::Portal))?;
+    let signed_in = flow.sign_in(portal, &prelogin).await?;
+    let request = flow
+        .finish(portal, prelogin.region(), signed_in, gateway)
+        .await?;
+    start(state, attempt, request).await
 }
 
-/// Full connect flow for SAML (browser-based) authentication.
-/// Returns the ConnectRequest plus the CachedAuth kept for gateway switching.
-pub async fn connect_saml(
-  portal: &str,
-  gateway: Option<&str>,
-  saml: SamlOpts,
-  opts: ConnectOpts,
-  ctx: FlowCtx<'_>,
-) -> anyhow::Result<(ConnectRequest, CachedAuth)> {
-  let SamlOpts { browser, auth_executable, clean, default_browser, hidpi } = saml;
-  let ConnectOpts { cert, tunnel, profile } = opts;
-  let FlowCtx { app, pick, cancellation } = ctx;
-  let gp_params = build_gp_params(&cert, &profile);
-  let os_profile = gp_params.os_profile().clone();
+/// Change gateway without signing in. The new gateway has to accept the
+/// session before the current tunnel is taken down.
+pub async fn switch_gateway(state: &AppState, attempt: &Attempt, gateway: &str) -> ApiResult<()> {
+    let cached = state
+        .cached_auth()
+        .ok_or_else(|| ApiError::new(ErrorKind::SignIn, "No saved session"))?;
+    let options = cached.options.clone();
+    let request = authenticate_cached(state, attempt, cached, Some(gateway), options).await?;
 
-  info!("Running prelogin for portal: {}", portal);
-  let options = PreloginOptions::default().external_browser_requested(default_browser);
-  let portal_prelogin = prelogin(portal, &gp_params, options).await?;
-  let region = portal_prelogin.region().to_owned();
+    info!("Switching gateway: disconnecting the current tunnel");
+    let mut changes = state.vpn_changes();
+    state
+        .client()?
+        .request(WsRequest::Disconnect(DisconnectRequest))
+        .await?;
+    let down = async {
+        // A closed or lagging channel means the state is unknown; ask the service then.
+        while let Ok(VpnState::Connected(_) | VpnState::Connecting(_) | VpnState::Disconnecting) =
+            changes.recv().await
+        {}
+    };
+    if tokio::time::timeout(Duration::from_secs(15), down)
+        .await
+        .is_err()
+    {
+        log::warn!("The service did not report the old tunnel as closed");
+    }
+    start(state, attempt, request).await
+}
 
-  let saml_request = match &portal_prelogin {
-    Prelogin::Saml(p) => Some(p.saml_request().to_owned()),
-    Prelogin::Standard(_) => None,
-  };
+async fn reconnect(
+    state: &AppState,
+    attempt: &Attempt,
+    cached: CachedAuth,
+    gateway: Option<&str>,
+    options: ConnectOptions,
+) -> ApiResult<()> {
+    info!("Using the saved portal session");
+    let request = authenticate_cached(state, attempt, cached, gateway, options).await?;
+    start(state, attempt, request).await
+}
 
-  info!("Launching browser authentication (clean={}, default_browser={})", clean, default_browser);
-  let mut launcher = SamlAuthLauncher::new(portal)
-    .auth_executable(auth_executable.as_deref())
-    .os_profile(&os_profile)
-    .certificate(cert.certificate.as_deref())
-    .sslkey(cert.sslkey.as_deref())
-    .key_password(cert.key_password.as_deref())
-    .hidpi(hidpi)
-    .browser(browser.as_deref())
-    .clean(clean)
-    .default_browser(default_browser && browser.is_none())
-    .cancellation(cancellation);
-  if let Some(ref req) = saml_request {
-    launcher = launcher.saml_request(req);
-  }
-  let cred = launcher.launch().await?;
+async fn authenticate_cached(
+    state: &AppState,
+    attempt: &Attempt,
+    cached: CachedAuth,
+    gateway: Option<&str>,
+    options: ConnectOptions,
+) -> ApiResult<ConnectRequest> {
+    let flow = Flow::new(state, attempt, options, false).await?;
+    attempt.step(Step::Contacting);
+    let credential = Credential::from(&cached.credential);
+    let config = discover(&cached.portal, &credential, &flow.params, &attempt.token)
+        .await
+        .map_err(|error| flow.failed(error, ErrorKind::SignIn))?;
+    let cookie = config.auth_cookie().clone();
+    let signed_in = SignedIn {
+        config,
+        cookie,
+        password: None,
+    };
+    flow.finish(&cached.portal, &cached.region, signed_in, gateway)
+        .await
+}
 
-  info!("Retrieving portal configuration");
-  let mut portal_config = retrieve_config(portal, &cred, &gp_params, cancellation).await?;
-  portal_config.sort_gateways(&region);
+async fn start(state: &AppState, attempt: &Attempt, request: ConnectRequest) -> ApiResult<()> {
+    attempt.check()?;
+    attempt.step(Step::Starting);
+    let mut changes = state.vpn_changes();
+    state
+        .client()?
+        .request(WsRequest::Connect(Box::new(request)))
+        .await?;
+    // Hold on until the service reports the attempt as its own. Otherwise the
+    // window would show "not connected" for a moment in between.
+    let _ = tokio::time::timeout(Duration::from_secs(5), changes.recv()).await;
+    Ok(())
+}
 
-  let gateways = portal_config.gateways();
-  anyhow::ensure!(!gateways.is_empty(), "No gateways found in portal configuration");
+impl<'a> Flow<'a> {
+    async fn new(
+        state: &'a AppState,
+        attempt: &'a Attempt,
+        options: ConnectOptions,
+        clean: bool,
+    ) -> ApiResult<Self> {
+        let identity = state.env().map(|env| env.host_info.host_identity);
+        let params = options.params(options.os_profile(identity).await?);
+        Ok(Self {
+            state,
+            attempt,
+            options,
+            params,
+            clean,
+        })
+    }
 
-  let selected_gateway = pick.pick(gateway, &portal_config, &gateways, app).await?;
-  let all_gateways: Vec<_> = gateways.into_iter().cloned().collect();
+    /// For calls that take no cancellation token of their own.
+    async fn cancellable<T>(&self, work: impl Future<Output = anyhow::Result<T>>) -> ApiResult<T> {
+        tokio::select! {
+          biased;
+          _ = self.attempt.token.cancelled() => Err(ApiError::cancelled()),
+          result = work => result.map_err(ApiError::from),
+        }
+    }
 
-  info!("Connecting to gateway: {}", selected_gateway.name());
+    /// Several libraries report a cancellation as a plain message.
+    fn failed(&self, error: anyhow::Error, step: ErrorKind) -> ApiError {
+        if self.attempt.token.is_cancelled() {
+            ApiError::cancelled()
+        } else {
+            ApiError::from(error).or(step)
+        }
+    }
 
-  let auth_cookie_cred: Credential = portal_config.auth_cookie().into();
-  let authentication = match gateway_auth(selected_gateway.server(), &auth_cookie_cred, gp_params.clone(), cancellation).await {
-    Ok(authentication) => authentication,
-    Err(e) => {
-      // Portal auth cookie rejected — fall back to gateway-level auth
-      info!(
-        "Portal auth cookie rejected by gateway ({}), trying gateway-level authentication",
-        e
-      );
-      let mut gw_params = gp_params.clone();
-      gw_params.set_is_gateway(true);
+    async fn sign_in(&self, portal: &str, prelogin: &Prelogin) -> ApiResult<SignedIn> {
+        let mut rejected = None;
+        loop {
+            let (credential, password) = match prelogin {
+                Prelogin::Saml(saml) => (
+                    self.browser(portal, saml.saml_request(), false).await?,
+                    None,
+                ),
+                Prelogin::Standard(_) => {
+                    let password = self.ask_password(portal, prelogin, rejected.take()).await?;
+                    (Credential::Password(clone(&password)), Some(password))
+                }
+            };
+            self.attempt.step(Step::SignIn);
+            let error = match discover(portal, &credential, &self.params, &self.attempt.token).await
+            {
+                Ok(config) => {
+                    let mut cookie = config.auth_cookie().clone();
+                    if let Some(password) = &password {
+                        // Portals that issue no cookie expect the password again.
+                        cookie = cookie.with_password(password.password());
+                    }
+                    return Ok(SignedIn {
+                        config,
+                        cookie,
+                        password,
+                    });
+                }
+                Err(error) => self.failed(error, ErrorKind::SignIn),
+            };
+            if password.is_none() || error.is_not_about_credentials() {
+                return Err(error);
+            }
+            rejected = Some(error.detail);
+        }
+    }
 
-      let gw_prelogin = prelogin(selected_gateway.server(), &gw_params, options).await?;
-      let gw_cred = match &gw_prelogin {
-        Prelogin::Saml(saml) => {
-          info!("Launching gateway browser authentication");
-          let saml_req = saml.saml_request().to_owned();
-          SamlAuthLauncher::new(selected_gateway.server())
-            .auth_executable(auth_executable.as_deref())
-            .os_profile(&os_profile)
-            .certificate(cert.certificate.as_deref())
-            .sslkey(cert.sslkey.as_deref())
-            .key_password(cert.key_password.as_deref())
-            .hidpi(hidpi)
+    async fn finish(
+        &self,
+        portal: &str,
+        region: &str,
+        signed_in: SignedIn,
+        preferred: Option<&str>,
+    ) -> ApiResult<ConnectRequest> {
+        let SignedIn {
+            mut config,
+            cookie,
+            password,
+        } = signed_in;
+        config.sort_gateways(region);
+        let gateway = self.pick_gateway(&config, preferred).await?;
+        self.attempt.step(Step::Gateway);
+        info!("Signing in to gateway {}", gateway.name());
+
+        let credential = Credential::from(&cookie);
+        let authentication = match self.gateway_login(&gateway, &credential, false).await {
+            Ok(authentication) => authentication,
+            Err(error) if error.kind != ErrorKind::SignIn => return Err(error),
+            Err(error) => {
+                info!("The gateway did not accept the portal session ({error}); signing in there");
+                self.gateway_sign_in(&gateway, password).await?
+            }
+        };
+
+        // The password must not outlive this attempt.
+        let cookie = config.auth_cookie().clone();
+        self.state
+            .cache_auth(cookie.can_authenticate_gateway().then(|| CachedAuth {
+                portal: portal.to_owned(),
+                region: region.to_owned(),
+                credential: cookie,
+                options: self.options.clone(),
+            }));
+        self.request(portal, &config, gateway, authentication)
+    }
+
+    async fn pick_gateway(
+        &self,
+        config: &PortalConfig,
+        preferred: Option<&str>,
+    ) -> ApiResult<Gateway> {
+        let gateways = config.gateways();
+        let first = *gateways
+            .first()
+            .ok_or_else(|| ApiError::new(ErrorKind::Portal, "The portal listed no gateways"))?;
+        if let Some(gateway) = preferred.and_then(|name| config.find_gateway(name)) {
+            return Ok(gateway.clone());
+        }
+        if gateways.len() == 1 {
+            return Ok(first.clone());
+        }
+        let prompt = Prompt::Gateway {
+            gateways: gateways.iter().map(|gateway| (*gateway).clone()).collect(),
+        };
+        match self.attempt.ask(prompt).await? {
+            Answer::Gateway { name: None } => Ok(first.clone()),
+            Answer::Gateway { name: Some(name) } => {
+                config.find_gateway(&name).cloned().ok_or_else(|| {
+                    ApiError::new(ErrorKind::Portal, format!("Gateway not found: {name}"))
+                })
+            }
+            _ => Err(ApiError::cancelled()),
+        }
+    }
+
+    async fn gateway_login(
+        &self,
+        gateway: &Gateway,
+        credential: &Credential,
+        as_gateway: bool,
+    ) -> ApiResult<GatewayAuthentication> {
+        let mut params = self.params.clone();
+        params.set_is_gateway(as_gateway);
+        let mut client = GatewayLoginClient::new(gateway.server(), params)?;
+        let mut asked = false;
+        loop {
+            let login = client
+                .login(credential, None, &self.attempt.token)
+                .await
+                .map_err(|error| self.failed(error, ErrorKind::SignIn))?;
+            match login {
+                GatewayLogin::Authenticated(authentication) => return Ok(authentication),
+                GatewayLogin::Mfa(message, input) => {
+                    let prompt = Prompt::Code {
+                        message,
+                        rejected: asked,
+                    };
+                    let Answer::Code { code } = self.attempt.ask(prompt).await? else {
+                        return Err(ApiError::cancelled());
+                    };
+                    asked = true;
+                    self.attempt.step(Step::Gateway);
+                    client.respond_mfa(&input, code.trim());
+                }
+            }
+        }
+    }
+
+    /// Some gateways run their own sign-in, whatever the portal accepted.
+    async fn gateway_sign_in(
+        &self,
+        gateway: &Gateway,
+        mut password: Option<PasswordCredential>,
+    ) -> ApiResult<GatewayAuthentication> {
+        let mut params = self.params.clone();
+        params.set_is_gateway(true);
+        let options =
+            PreloginOptions::default().external_browser_requested(self.options.external_browser);
+        let prelogin = self
+            .cancellable(prelogin(gateway.server(), &params, options))
+            .await
+            .map_err(|error| error.or(ErrorKind::Portal))?;
+        if let Prelogin::Saml(saml) = &prelogin {
+            let credential = self
+                .browser(gateway.server(), saml.saml_request(), true)
+                .await?;
+            self.attempt.step(Step::Gateway);
+            return self.gateway_login(gateway, &credential, true).await;
+        }
+        let mut rejected = None;
+        loop {
+            // The portal password usually works here too; ask only if it does not.
+            let password = match password.take() {
+                Some(password) => password,
+                None => {
+                    self.ask_password(gateway.name(), &prelogin, rejected.take())
+                        .await?
+                }
+            };
+            self.attempt.step(Step::Gateway);
+            match self
+                .gateway_login(gateway, &Credential::Password(password), true)
+                .await
+            {
+                Err(error) if error.kind == ErrorKind::SignIn => rejected = Some(error.detail),
+                result => return result,
+            }
+        }
+    }
+
+    async fn ask_password(
+        &self,
+        server: &str,
+        prelogin: &Prelogin,
+        rejected: Option<String>,
+    ) -> ApiResult<PasswordCredential> {
+        let Prelogin::Standard(form) = prelogin else {
+            return Err(ApiError::new(
+                ErrorKind::SignIn,
+                "The server expects a browser sign-in",
+            ));
+        };
+        let prompt = Prompt::Password {
+            server: server.to_owned(),
+            message: form.auth_message().to_owned(),
+            username_label: form.label_username().to_owned(),
+            password_label: form.label_password().to_owned(),
+            rejected,
+        };
+        match self.attempt.ask(prompt).await? {
+            Answer::Password { username, password } => {
+                let password = Zeroizing::new(password);
+                Ok(PasswordCredential::new(username.trim(), &password))
+            }
+            _ => Err(ApiError::cancelled()),
+        }
+    }
+
+    async fn browser(
+        &self,
+        server: &str,
+        saml_request: &str,
+        as_gateway: bool,
+    ) -> ApiResult<Credential> {
+        self.attempt.step(Step::Browser);
+        // The authenticator that was installed with this app matches it.
+        let bundled = common::binary_paths::gpauth();
+        let executable = if bundled.is_file() {
+            bundled
+        } else {
+            PathBuf::from(
+                self.state
+                    .env()
+                    .map(|env| env.auth_executable)
+                    .unwrap_or_default(),
+            )
+        };
+        let executable = executable.to_string_lossy();
+        let browser = self
+            .options
+            .external_browser
+            .then(browser_wrapper)
+            .flatten();
+        let browser = browser.as_ref().map(|path| path.to_string_lossy());
+        let key_password = self
+            .options
+            .key_password
+            .as_deref()
+            .filter(|password| !password.is_empty());
+        SamlAuthLauncher::new(server)
+            .auth_executable(Some(&executable))
+            .gateway(as_gateway)
+            .saml_request(saml_request)
+            .os_profile(self.params.os_profile())
+            .certificate(set(&self.options.certificate))
+            .sslkey(set(&self.options.client_key))
+            .key_password(key_password)
+            .hidpi(self.options.hidpi)
+            .clean(self.clean)
             .browser(browser.as_deref())
-            .clean(clean)
-            .default_browser(default_browser && browser.is_none())
-            .gateway(true)
-            .saml_request(&saml_req)
-            .cancellation(cancellation)
+            .default_browser(self.options.external_browser && browser.is_none())
+            .cancellation(&self.attempt.token)
             .launch()
-            .await?
-        }
-        Prelogin::Standard(_) => {
-          anyhow::bail!(
-            "Gateway requires username/password authentication. Please use the CLI: gpclient connect"
-          )
-        }
-      };
-
-      gateway_auth(selected_gateway.server(), &gw_cred, gw_params, cancellation).await?
+            .await
+            .map_err(|error| self.failed(error, ErrorKind::SignIn))
     }
-  };
 
-  let policy = portal_config.internal_session_policy().unwrap_or_default();
-  let plan = ConnectionPlan::new(
-    vec![AuthenticatedGateway {
-      gateway: selected_gateway.clone(),
-      authentication,
-      binding: None,
-    }],
-    vec![],
-    policy,
-  )?;
+    fn request(
+        &self,
+        portal: &str,
+        config: &PortalConfig,
+        gateway: Gateway,
+        authentication: GatewayAuthentication,
+    ) -> ApiResult<ConnectRequest> {
+        let options = &self.options;
+        let settings = |error: String| ApiError::new(ErrorKind::Settings, error);
+        let plan = ConnectionPlan::new(
+            vec![AuthenticatedGateway {
+                gateway: gateway.clone(),
+                authentication,
+                binding: None,
+            }],
+            vec![],
+            config.internal_session_policy().unwrap_or_default(),
+        )?;
+        let gateways = config.gateways().into_iter().cloned().collect();
+        let request =
+            ConnectRequest::new(ConnectInfo::new(portal.to_owned(), gateway, gateways), plan)
+                .with_os_profile(self.params.os_profile())
+                .with_disable_ipv6(options.disable_ipv6)
+                .with_no_dtls(options.no_dtls)
+                .with_reconnect_timeout(
+                    options
+                        .reconnect_timeout
+                        .filter(|seconds| *seconds > 0)
+                        .unwrap_or(300),
+                )
+                .with_mtu(options.mtu.unwrap_or(0))
+                .with_hip_source(options.hip_source())
+                .with_allow_extend_session(config.allow_extend_session().unwrap_or(false));
+        let request = options.split.apply(request).map_err(settings)?;
+        self.with_identity(request).map_err(settings)
+    }
 
-  let connect_info = ConnectInfo::new(portal.to_owned(), selected_gateway, all_gateways);
-  let req = ConnectRequest::new(connect_info, plan)
-    .with_os_profile(&os_profile)
-    .with_disable_ipv6(tunnel.disable_ipv6)
-    .with_no_dtls(tunnel.no_dtls)
-    .with_vpnc_script(tunnel.vpnc_script.clone())
-    .with_reconnect_timeout(tunnel.reconnect_timeout)
-    .with_mtu(tunnel.mtu)
-    .with_hip_source(tunnel.hip_source.clone())
-    .with_certificate(cert.certificate.clone())
-    .with_sslkey(cert.sslkey.clone())
-    .with_key_password(cert.key_password.clone());
-  let cached = CachedAuth { portal: portal.to_owned(), region, cred: auth_cookie_cred.clone(), cert, tunnel, profile };
-  Ok((req, cached))
+    /// The Linux service reads the certificate files itself. The others take the
+    /// contents, so a user cannot make them open a file they may not read.
+    fn with_identity(&self, request: ConnectRequest) -> Result<ConnectRequest, String> {
+        let certificate = set(&self.options.certificate);
+        let key = set(&self.options.client_key);
+        if certificate.is_none() {
+            return Ok(request);
+        }
+        let request = request.with_key_password(
+            self.options
+                .key_password
+                .clone()
+                .filter(|password| !password.is_empty()),
+        );
+        if cfg!(target_os = "linux") {
+            return Ok(request
+                .with_certificate(certificate.map(str::to_owned))
+                .with_sslkey(key.map(str::to_owned)));
+        }
+        let read = |path: Option<&str>| {
+            path.map(|path| {
+                std::fs::read(path).map_err(|error| format!("Cannot read {path}: {error}"))
+            })
+            .transpose()
+        };
+        Ok(request
+            .with_certificate_data(read(certificate)?)
+            .with_sslkey_data(read(key)?))
+    }
 }
 
-/// Full connect flow for standard (username/password) authentication.
-/// Returns the ConnectRequest plus the CachedAuth kept for gateway switching.
-pub async fn connect_password(
-  portal: &str,
-  gateway: Option<&str>,
-  username: &str,
-  password: &str,
-  opts: ConnectOpts,
-  ctx: FlowCtx<'_>,
-) -> anyhow::Result<(ConnectRequest, CachedAuth)> {
-  let ConnectOpts { cert, tunnel, profile } = opts;
-  let FlowCtx { app, pick, cancellation } = ctx;
-  let gp_params = build_gp_params(&cert, &profile);
-  let os_profile = gp_params.os_profile().clone();
-
-  info!("Running prelogin for portal: {}", portal);
-  let prelogin_result = prelogin(portal, &gp_params, PreloginOptions::default()).await?;
-  let region = prelogin_result.region().to_owned();
-
-  let cred = Credential::Password(PasswordCredential::new(username, password));
-
-  info!("Retrieving portal configuration");
-  let mut portal_config = retrieve_config(portal, &cred, &gp_params, cancellation).await?;
-  portal_config.sort_gateways(&region);
-
-  let gateways = portal_config.gateways();
-  anyhow::ensure!(!gateways.is_empty(), "No gateways found in portal configuration");
-
-  let selected_gateway = pick.pick(gateway, &portal_config, &gateways, app).await?;
-  let all_gateways: Vec<_> = gateways.into_iter().cloned().collect();
-
-  info!("Connecting to gateway: {}", selected_gateway.name());
-
-  let auth_cookie_cred: Credential = portal_config.auth_cookie().into();
-  let authentication =
-    gateway_auth(selected_gateway.server(), &auth_cookie_cred, gp_params, cancellation).await?;
-
-  let policy = portal_config.internal_session_policy().unwrap_or_default();
-  let plan = ConnectionPlan::new(
-    vec![AuthenticatedGateway {
-      gateway: selected_gateway.clone(),
-      authentication,
-      binding: None,
-    }],
-    vec![],
-    policy,
-  )?;
-
-  let connect_info = ConnectInfo::new(portal.to_owned(), selected_gateway, all_gateways);
-  let req = ConnectRequest::new(connect_info, plan)
-    .with_os_profile(&os_profile)
-    .with_disable_ipv6(tunnel.disable_ipv6)
-    .with_no_dtls(tunnel.no_dtls)
-    .with_vpnc_script(tunnel.vpnc_script.clone())
-    .with_reconnect_timeout(tunnel.reconnect_timeout)
-    .with_mtu(tunnel.mtu)
-    .with_hip_source(tunnel.hip_source.clone())
-    .with_certificate(cert.certificate.clone())
-    .with_sslkey(cert.sslkey.clone())
-    .with_key_password(cert.key_password.clone());
-  let cached = CachedAuth { portal: portal.to_owned(), region, cred: auth_cookie_cred.clone(), cert, tunnel, profile };
-  Ok((req, cached))
+fn clone(password: &PasswordCredential) -> PasswordCredential {
+    PasswordCredential::new(password.username(), password.password())
 }
 
-/// Connect reusing the cached portal session — no re-auth.
-/// Fails if the cached cookie is expired/rejected; caller should fall back to
-/// a normal connect in that case. Returns the request plus the refreshed
-/// CachedAuth (the portal rotates its auth cookie on each config fetch).
-pub async fn connect_with_credential(
-  cached: &CachedAuth,
-  gateway: Option<&str>,
-  ctx: FlowCtx<'_>,
-) -> anyhow::Result<(ConnectRequest, CachedAuth)> {
-  let FlowCtx { app, pick, cancellation } = ctx;
-  let gp_params = build_gp_params(&cached.cert, &cached.profile);
-  let os_profile = gp_params.os_profile().clone();
+/// On Linux a wrapper opens the sign-in in its own browser profile, so the VPN
+/// account does not mix with the user's everyday one.
+fn browser_wrapper() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let home =
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/gp-auth-browser"));
+    home.into_iter()
+        .chain([PathBuf::from("/usr/libexec/npclient/gp-auth-browser")])
+        .find(|path| path.is_file())
+}
 
-  let mut portal_config = retrieve_config(&cached.portal, &cached.cred, &gp_params, cancellation).await?;
-  portal_config.sort_gateways(&cached.region);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-  let gateways = portal_config.gateways();
-  anyhow::ensure!(!gateways.is_empty(), "No gateways found in portal configuration");
+    #[test]
+    fn options_accept_what_the_window_sends() {
+        let options: ConnectOptions = serde_json::from_value(serde_json::json!({
+          "reuseSession": true,
+          "clientOs": "windows",
+          "osVersion": "  ",
+          "vpnPrefixes": "10.0.0.0/8 192.168.9.0/24",
+          "dnsRouteTtl": 60,
+          "hipReport": true,
+          "mtu": null
+        }))
+        .unwrap();
+        assert!(options.reuse_session && !options.external_browser);
+        assert_eq!(options.client_os(), ClientOs::Windows);
+        assert_eq!(set(&options.os_version), None);
+        assert!(matches!(options.hip_source(), HipSource::Generated));
+        assert!(options.split.validate().is_ok());
+    }
 
-  let selected_gateway = pick.pick(gateway, &portal_config, &gateways, app).await?;
-  let all_gateways: Vec<_> = gateways.into_iter().cloned().collect();
-
-  info!("Connecting to gateway with cached session: {}", selected_gateway.name());
-
-  let auth_cookie_cred: Credential = portal_config.auth_cookie().into();
-  let authentication = gateway_auth(selected_gateway.server(), &auth_cookie_cred, gp_params.clone(), cancellation)
-    .await
-    .map_err(|e| anyhow::anyhow!("Re-auth with cached session failed ({}). Connect again to re-authenticate.", e))?;
-
-  let policy = portal_config.internal_session_policy().unwrap_or_default();
-  let plan = ConnectionPlan::new(
-    vec![AuthenticatedGateway {
-      gateway: selected_gateway.clone(),
-      authentication,
-      binding: None,
-    }],
-    vec![],
-    policy,
-  )?;
-
-  let connect_info = ConnectInfo::new(cached.portal.clone(), selected_gateway, all_gateways);
-  let req = ConnectRequest::new(connect_info, plan)
-    .with_os_profile(&os_profile)
-    .with_disable_ipv6(cached.tunnel.disable_ipv6)
-    .with_no_dtls(cached.tunnel.no_dtls)
-    .with_vpnc_script(cached.tunnel.vpnc_script.clone())
-    .with_reconnect_timeout(cached.tunnel.reconnect_timeout)
-    .with_mtu(cached.tunnel.mtu)
-    .with_hip_source(cached.tunnel.hip_source.clone())
-    .with_certificate(cached.cert.certificate.clone())
-    .with_sslkey(cached.cert.sslkey.clone())
-    .with_key_password(cached.cert.key_password.clone());
-  let fresh = CachedAuth {
-    portal: cached.portal.clone(),
-    region: cached.region.clone(),
-    cred: auth_cookie_cred,
-    cert: cached.cert.clone(),
-    tunnel: cached.tunnel.clone(),
-    profile: cached.profile.clone(),
-  };
-  Ok((req, fresh))
+    #[test]
+    fn hip_script_is_only_used_on_linux() {
+        let options = ConnectOptions {
+            hip_report: true,
+            hip_script: Some("/opt/hip.sh".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            matches!(options.hip_source(), HipSource::UserScript { .. }),
+            cfg!(target_os = "linux")
+        );
+    }
 }

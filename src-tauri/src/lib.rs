@@ -1,8 +1,12 @@
-pub(crate) mod app;
-pub(crate) mod commands;
-pub(crate) mod connect;
-pub(crate) mod service_client;
-pub(crate) mod settings;
-pub(crate) mod vpn_prefixes;
+mod app;
+mod commands;
+mod connect;
+mod credential;
+mod error;
+mod service;
+mod settings;
+mod split_tunnel;
+mod state;
+mod tray;
 
 pub mod cli;
