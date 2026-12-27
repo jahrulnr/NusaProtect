@@ -25,9 +25,10 @@ fail() {
 }
 trap 'fail "line $LINENO"' ERR
 
-# What the VPN could leave behind. ARP and neighbour entries come and go by themselves.
+# What the VPN could leave behind. ARP and neighbour entries come and go by
+# themselves, and reach_gateway below changes how this Mac reaches itself.
 state() {
-  netstat -rnf inet | awk 'NR > 4 && $3 !~ /L/ { print $1, $2, $3, $4 }' | grep -vE '^(224|255)' | sort
+  netstat -rnf inet | awk 'NR > 4 && $3 !~ /L/ { print $1, $2, $3, $4 }' | grep -vE "^(224|255|$address)" | sort
   scutil --dns | awk '/^DNS configuration \(for scoped/ { exit } /nameserver|domain|port/ { print $1, $2, $3 }' | sort -u
   ls /etc/resolver 2>/dev/null || true
 }
@@ -70,10 +71,10 @@ ok "installed, and the service runs from a protected folder"
 
 # The gateway is this same Mac. The client sends its packets to the router, as
 # it must for a real gateway, and not every router sends them back.
-has_gateway_route() { netstat -rnf inet | awk -v address="$address" '$1 == address && $2 != "127.0.0.1" && $3 ~ /G/ { found = 1 } END { exit !found }'; }
+has_gateway_route() { netstat -rnf inet | awk -v address="$address" '$1 == address && $3 ~ /G/ { found = 1 } END { exit !found }'; }
 reach_gateway() {
   until_true 40 "the tunnel is up" has_gateway_route
-  sudo route -n change -host "$address" 127.0.0.1 > /dev/null
+  sudo route -n delete -host "$address" > /dev/null
 }
 
 tunnel_works() {
