@@ -68,7 +68,16 @@ until_true 20 "the service runs" service_runs
 npclient --version
 ok "installed, and the service runs from a protected folder"
 
+# The gateway is this same Mac. The client sends its packets to the router, as
+# it must for a real gateway, and not every router sends them back.
+has_gateway_route() { netstat -rnf inet | awk -v address="$address" '$1 == address && $2 != "127.0.0.1" && $3 ~ /G/ { found = 1 } END { exit !found }'; }
+reach_gateway() {
+  until_true 40 "the tunnel is up" has_gateway_route
+  sudo route -n change -host "$address" 127.0.0.1 > /dev/null
+}
+
 tunnel_works() {
+  reach_gateway
   until_true 40 "the work name resolves" resolves intranet.corp.test 10.77.1.10
   ping -c 2 -t 5 10.77.1.10 > /dev/null || fail "the work address does not answer"
   ok "a work name and its address work"
@@ -94,6 +103,7 @@ sudo pkill -TERM -x npclient
 until_true 20 "the network is as before" clean
 ok "disconnecting restores routes and DNS"
 connect
+reach_gateway
 until_true 40 "the work name resolves again" resolves intranet.corp.test 10.77.1.10
 sudo pkill -KILL -x npclient
 sleep 1
