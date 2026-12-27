@@ -22,15 +22,14 @@ selected type. The gateway-based connection name is unchanged.
 `BUILD_VERSION` must contain four numeric components. `PRODUCT_VERSION` must
 match the payload's `build-info.json`. `DISPLAY_VERSION` is the full release
 identity, including the snapshot build when applicable. The payload must contain matching
-`gpgui.exe`, `gpauth.exe`, `gpservice.exe`, their DLL dependency closure, the
+`npgui.exe`, `npauth.exe`, `npservice.exe`, their DLL dependency closure, the
 vendor-signed `wintun.dll`, `licenses`, and `build-info.json`. The `cli` folder
-contains `gpclient.exe` and its application-local DLLs. The NSIS compiler
+contains `npclient.exe` and its application-local DLLs. The NSIS compiler
 adds the generated uninstaller; it is not a separately built executable.
 
 The installer, extraction progress and uninstaller use the shared Windows icon
 from `apps/gpauth/icons/windows/icon.ico`. The confirmation and Finish pages use `sidebar.bmp`,
 derived from that same icon. After regenerating application icons, run
-`powershell -NoProfile -File scripts/generate-windows-installer-artwork.ps1`
 on Windows and retain the updated bitmap before building installers.
 
 The development ZIP includes the same machine implementation as
@@ -96,17 +95,17 @@ each entry whole. The bundle includes `licenses/file-rotate.txt` for the Windows
 service's rotation library.
 
 On a disposable Windows installation, verify a normal A-to-B upgrade and a B
-payload whose `gpservice.exe` is replaced with another valid PE executable that
+payload whose `npservice.exe` is replaced with another valid PE executable that
 cannot host a Windows service. The latter must fail service startup, restore A's
 files and uninstall metadata, and leave A's service running. Also check held
 runtime files, active GUI/auth windows, Wintun-signature failure, and concurrent
 installer attempts. Do not run failure fixtures against a live company VPN.
 
-The installer includes `NusaProtect\cli\gpclient.exe`. From an administrator
+The installer includes `NusaProtect\cli\npclient.exe`. From an administrator
 PowerShell, connect to your portal and press Ctrl+C to disconnect.
 
 ```powershell
-& "$env:ProgramFiles\NusaProtect\cli\gpclient.exe" connect vpn.example.com
+& "$env:ProgramFiles\NusaProtect\cli\npclient.exe" connect vpn.example.com
 ```
 
 Embedded SAML sign-in from an elevated terminal requires an interactive Windows

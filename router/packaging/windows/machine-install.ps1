@@ -19,7 +19,7 @@ $state = Join-Path $programData 'NusaProtect'
 $private = Join-Path $state 'Private'
 $tunnelLock = $null
 $serviceName = 'NusaProtect'
-$serviceBinary = Join-Path $destination 'gpservice.exe'
+$serviceBinary = Join-Path $destination 'npservice.exe'
 $shortcutPath = Join-Path $programData 'Microsoft\Windows\Start Menu\Programs\NusaProtect.lnk'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NusaProtect'
 $recoveryKey = 'HKLM:\SOFTWARE\NusaProtect\NetworkRecovery'
@@ -55,11 +55,11 @@ function Set-DirectoryAcl([string]$Path, [string]$Descriptor) {
 function Wait-ForApplications {
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
   do {
-    $clientPath = Join-Path $destination 'cli\gpclient.exe'
-    $guiPaths = @((Join-Path $destination 'gpgui.exe'), (Join-Path $destination 'gpauth.exe'))
-    $running = @(Get-CimInstance Win32_Process -Filter "Name='gpgui.exe' OR Name='gpauth.exe' OR Name='gpclient.exe'")
+    $clientPath = Join-Path $destination 'cli\npclient.exe'
+    $guiPaths = @((Join-Path $destination 'npgui.exe'), (Join-Path $destination 'npauth.exe'))
+    $running = @(Get-CimInstance Win32_Process -Filter "Name='npgui.exe' OR Name='npauth.exe' OR Name='npclient.exe'")
     if ($running.ExecutablePath -contains $clientPath) {
-      throw 'Close gpclient.exe before installing or removing NusaProtect.'
+      throw 'Close npclient.exe before installing or removing NusaProtect.'
     }
     $running = @($running | Where-Object { $_.ExecutablePath -in $guiPaths })
     if (!$running.Count) { return }
@@ -221,17 +221,17 @@ namespace NusaProtect.Installer {
 function Set-InstallationMetadata([string]$InstalledVersion) {
   $shell = New-Object -ComObject WScript.Shell
   $shortcut = $shell.CreateShortcut($shortcutPath)
-  $shortcut.TargetPath = Join-Path $destination 'gpgui.exe'
+  $shortcut.TargetPath = Join-Path $destination 'npgui.exe'
   $shortcut.WorkingDirectory = $destination
   $shortcut.Description = 'A GUI client for GlobalProtect VPN'
-  $shortcut.IconLocation = (Join-Path $destination 'gpgui.exe') + ',0'
+  $shortcut.IconLocation = (Join-Path $destination 'npgui.exe') + ',0'
   $shortcut.Save()
   Set-ShortcutAppUserModelId $shortcutPath 'io.github.jahrulnr.nusaprotect'
   if (Test-Path -LiteralPath (Join-Path $destination 'uninstall.exe')) {
     New-Item -Path $uninstallKey -Force | Out-Null
     $values = @{
       DisplayName = 'NusaProtect'; DisplayVersion = $InstalledVersion; Publisher = 'NusaProtect'
-      InstallLocation = $destination; DisplayIcon = (Join-Path $destination 'gpgui.exe')
+      InstallLocation = $destination; DisplayIcon = (Join-Path $destination 'npgui.exe')
       UninstallString = '"' + (Join-Path $destination 'uninstall.exe') + '"'
     }
     foreach ($entry in $values.GetEnumerator()) {
@@ -257,7 +257,7 @@ function Restore-InstallationMetadata {
 
 function Remove-OwnedLoginItem {
   # Elevation can run the uninstaller under a different account from the desktop user.
-  $gui = Join-Path $destination 'gpgui.exe'
+  $gui = Join-Path $destination 'npgui.exe'
   $commands = @("`"$gui`" --autostart", "`"\\?\$gui`" --autostart")
   foreach ($sid in [Microsoft.Win32.Registry]::Users.GetSubKeyNames()) {
     if ($sid -notmatch '^S-1-(5-21|12-1)-[0-9-]+$') { continue }
@@ -280,7 +280,7 @@ function Remove-OwnedCallback {
   $commandKey = "$callback\shell\open\command"
   if (Test-Path $commandKey) {
     $command = (Get-Item $commandKey).GetValue('')
-    $authBinary = Join-Path $destination 'gpauth.exe'
+    $authBinary = Join-Path $destination 'npauth.exe'
     $owned = @("`"$authBinary`" auth-callback `"%1`"", "`"\\?\$authBinary`" auth-callback `"%1`"")
     if ($command -in $owned) { Remove-Item $callback -Recurse -Force }
   }
@@ -322,7 +322,7 @@ try {
     if ($source -eq $destination -or $source.StartsWith($destination + '\', [StringComparison]::OrdinalIgnoreCase)) {
       throw 'Install from an extracted package outside the application folder.'
     }
-    foreach ($name in @('gpservice.exe', 'gpauth.exe', 'gpgui.exe', 'gp-posture.exe', 'libopenconnect-5.dll', 'wintun.dll', 'build-info.json', 'cli\gpclient.exe', 'cli\libopenconnect-5.dll', 'cli\wintun.dll')) {
+    foreach ($name in @('npservice.exe', 'npauth.exe', 'npgui.exe', 'libopenconnect-5.dll', 'wintun.dll', 'build-info.json', 'cli\npclient.exe', 'cli\libopenconnect-5.dll', 'cli\wintun.dll')) {
       if (!(Test-Path -LiteralPath (Join-Path $source $name) -PathType Leaf)) { throw "Missing Windows package file: $name" }
     }
     $info = Get-Content -LiteralPath (Join-Path $source 'build-info.json') -Raw | ConvertFrom-Json
@@ -345,22 +345,17 @@ try {
     if ((Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name InstallationType) -eq 'Server Core') {
       throw 'NusaProtect requires Windows Server with Desktop Experience.'
     }
-    foreach ($library in @('mfplat.dll', 'mfreadwrite.dll')) {
-      if (!(Test-Path -LiteralPath (Join-Path ([Environment]::SystemDirectory) $library) -PathType Leaf)) {
-        throw 'NusaProtect requires Media Foundation. On Windows N, install the Media Feature Pack, then run setup again.'
-      }
-    }
     $cliDirectory = Join-Path $source 'cli'
     Assert-RegularDirectory $cliDirectory
     foreach ($item in Get-ChildItem -LiteralPath $cliDirectory -Force) {
-      if ($item.PSIsContainer -or ($item.Name -ne 'gpclient.exe' -and $item.Extension -ne '.dll')) {
+      if ($item.PSIsContainer -or ($item.Name -ne 'npclient.exe' -and $item.Extension -ne '.dll')) {
         throw "Unexpected Windows CLI runtime file: $($item.Name)"
       }
     }
     $payload = @(Get-ChildItem -LiteralPath $source -Force | Where-Object {
       ($_.PSIsContainer -and $_.Name -in @('licenses', 'cli')) -or
       (!$_.PSIsContainer -and ($_.Extension -eq '.dll' -or
-        $_.Name -in @('gpservice.exe', 'gpauth.exe', 'gpgui.exe', 'gp-posture.exe', 'uninstall.exe', 'build-info.json')))
+        $_.Name -in @('npservice.exe', 'npauth.exe', 'npgui.exe', 'uninstall.exe', 'build-info.json')))
     })
     foreach ($item in $payload) {
       $items = @($item)

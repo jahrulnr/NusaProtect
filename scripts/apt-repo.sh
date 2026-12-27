@@ -35,14 +35,20 @@ esac
 
 root=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
 name=$(basename "$deb")
-install -d "$repo/$pool/main/n/nusaprotect" "$repo/dists/$suite/main/binary-amd64"
+install -d "$repo/$pool/main/n/nusaprotect"
 install -m 644 "$deb" "$repo/$pool/main/n/nusaprotect/$name"
 install -m 644 "$root/packaging/apt/nusaprotect.gpg" "$repo/nusaprotect.gpg"
 
+# Every architecture that apt may ask for gets its list, even an empty one.
+architectures="amd64 arm64"
 (
   cd "$repo"
-  dpkg-scanpackages "$pool" /dev/null > "dists/$suite/main/binary-amd64/Packages"
-  gzip -9 -c "dists/$suite/main/binary-amd64/Packages" > "dists/$suite/main/binary-amd64/Packages.gz"
+  for arch in $architectures; do
+    list="dists/$suite/main/binary-$arch"
+    install -d "$list"
+    dpkg-scanpackages --arch "$arch" "$pool" /dev/null > "$list/Packages"
+    gzip -9n -c "$list/Packages" > "$list/Packages.gz"
+  done
 )
 
 release="$repo/dists/$suite/Release"
@@ -51,11 +57,11 @@ release="$repo/dists/$suite/Release"
   echo "Label: NusaProtect"
   echo "Suite: $suite"
   echo "Codename: $suite"
-  echo "Architectures: amd64"
+  echo "Architectures: $architectures"
   echo "Components: main"
   echo "Date: $(date -Ru)"
   echo "SHA256:"
-  for file in main/binary-amd64/Packages main/binary-amd64/Packages.gz; do
+  for file in $(cd "$repo/dists/$suite" && ls main/binary-*/Packages*); do
     hash=$(sha256sum "$repo/dists/$suite/$file" | awk '{print $1}')
     size=$(wc -c < "$repo/dists/$suite/$file")
     printf ' %s %8d %s\n' "$hash" "$size" "$file"
