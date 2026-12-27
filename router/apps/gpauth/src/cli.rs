@@ -364,6 +364,7 @@ mod tests {
     let error = ServerTlsError {
       server: "https://vpn.example.com".into(),
       kind: gpapi::error::ServerTlsErrorKind::ClientCertificateRequired,
+      reason: None,
     };
     let outcome = auth_outcome(Err(anyhow::Error::new(error).context("retry failed")), None);
     assert_eq!(

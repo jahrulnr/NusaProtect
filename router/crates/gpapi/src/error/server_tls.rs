@@ -12,7 +12,7 @@ pub struct ServerTlsError {
   pub server: String,
   pub kind: ServerTlsErrorKind,
   /// What is wrong with the certificate, as the end of a sentence.
-  #[serde(default)]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub reason: Option<String>,
 }
 
@@ -102,7 +102,9 @@ pub(crate) fn certificate_problem(problem: &rustls::CertificateError) -> String 
     NotValidForName => "it is for another name".into(),
     UnsupportedSignatureAlgorithmContext { .. } => "it is signed with an outdated method such as SHA-1".into(),
     BadSignature => "its key is too short or its signature is wrong".into(),
-    Other(other) if other.to_string().contains("CaUsedAsEndEntity") || format!("{other:?}").contains("CaUsedAsEndEntity") => {
+    Other(other)
+      if other.to_string().contains("CaUsedAsEndEntity") || format!("{other:?}").contains("CaUsedAsEndEntity") =>
+    {
       "it is the certificate of an authority, and a server needs one of its own".into()
     }
     other => other.to_string(),
@@ -217,7 +219,10 @@ mod tests {
         .to_string()
     };
     let expired = describe(rustls::CertificateError::Expired);
-    assert!(expired.contains("https://gateway.example.com (it has expired)"), "{expired}");
+    assert!(
+      expired.contains("https://gateway.example.com (it has expired)"),
+      "{expired}"
+    );
     let other = describe(rustls::CertificateError::NotValidForNameContext {
       expected: rustls::pki_types::ServerName::try_from("gateway.example.com").unwrap(),
       presented: vec!["other.example.com".into()],
@@ -225,7 +230,10 @@ mod tests {
     assert!(other.contains("it is for other.example.com"), "{other}");
     let outdated = rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure);
     let outdated = ServerTlsError::from_request(&server, &outdated, false).unwrap();
-    assert_eq!(ServerTlsErrorKind::from_error(&outdated), Some(ServerTlsErrorKind::Outdated));
+    assert_eq!(
+      ServerTlsErrorKind::from_error(&outdated),
+      Some(ServerTlsErrorKind::Outdated)
+    );
   }
 
   #[test]
