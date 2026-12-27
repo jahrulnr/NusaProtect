@@ -4,6 +4,7 @@
 //   type TEXT     types into the field that has the focus
 //   key NAME      presses a key: Enter, Tab or Space
 //   shot FILE     saves a picture of the window
+//   layout        fails if a control or text is cut off or outside the window
 //   text          prints what the page says
 import { writeFileSync } from "node:fs";
 
@@ -68,6 +69,26 @@ if (command === "wait") {
   await sleep(500);
   const { data } = await call("Page.captureScreenshot", { format: "png" });
   writeFileSync(argument, Buffer.from(data, "base64"));
+} else if (command === "layout") {
+  const { summary, problems } = await evaluate(`(() => {
+    const width = document.documentElement.clientWidth;
+    const problems = [];
+    if (document.documentElement.scrollWidth > width) problems.push("the page scrolls sideways");
+    for (const element of document.querySelectorAll("h1, h2, p, label, button, input, select, a, dt, dd")) {
+      const box = element.getBoundingClientRect();
+      if (!box.width || !element.checkVisibility()) continue;
+      const name = element.tagName + " " + (element.innerText || element.getAttribute("aria-label") || element.id).slice(0, 40);
+      if (box.left < 0 || box.right > width + 1) problems.push(name + " is outside the window");
+      if (/^(BUTTON|H1|LABEL)$/.test(element.tagName) && element.scrollWidth > element.clientWidth + 1 && element.clientWidth) problems.push(name + " is cut off");
+    }
+    const style = getComputedStyle(document.body);
+    return {
+      summary: innerWidth + "x" + innerHeight + " at " + devicePixelRatio + ", " + style.fontFamily.slice(0, 60) + " " + style.fontSize,
+      problems,
+    };
+  })()`);
+  console.log(`layout: ${summary}`);
+  if (problems.length) throw new Error(problems.join("\n"));
 } else if (command === "text") {
   console.log(await text());
 } else {

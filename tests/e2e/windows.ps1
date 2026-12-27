@@ -129,16 +129,19 @@ try {
   $gui = Start-Process (Join-Path $program 'npgui.exe') -PassThru
   App 'wait', 'Not connected'
   App 'shot', (Join-Path $Screenshots 'app-1-start.png')
+  App 'layout'
   App 'type', "${name}:8443"
   App 'key', 'Enter'
   App 'wait', 'Sign in'
   App 'shot', (Join-Path $Screenshots 'app-2-sign-in.png')
+  App 'layout'
   App 'type', 'tester'
   App 'key', 'Tab'
   App 'type', 'correct horse'
   App 'key', 'Enter'
   App 'wait', 'Connected'
   App 'shot', (Join-Path $Screenshots 'app-3-connected.png')
+  App 'layout'
   Assert-Tunnel
   Ok 'the app connects through the service'
 
