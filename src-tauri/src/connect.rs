@@ -548,6 +548,7 @@ impl<'a> Flow<'a> {
             .auth_executable(Some(&executable))
             .gateway(as_gateway)
             .saml_request(saml_request)
+            .window_title("NusaProtect sign-in")
             .os_profile(self.params.os_profile())
             .certificate(set(&self.options.certificate))
             .sslkey(set(&self.options.client_key))

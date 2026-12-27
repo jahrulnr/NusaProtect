@@ -210,7 +210,12 @@ impl State {
         } else {
           let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
           args.WebErrorStatus(&mut error)?;
-          if error != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+          // Both also mean that another page took over, which is how the empty
+          // first page and many sign-in redirects end. When a connection really
+          // breaks off, WebView2 shows its own page that can load again.
+          if error != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+            && error != COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+          {
             state.messenger.send_auth_event(AuthEvent::Error(
               generation,
               AuthError::LoadFailed(anyhow::anyhow!("WebView2 navigation failed ({})", error.0)),
