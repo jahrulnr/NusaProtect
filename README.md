@@ -144,7 +144,7 @@ sudo apt-get install -y build-essential pkg-config autoconf automake autopoint l
 
 The OpenConnect build in `router/` needs the pkg-config modules `libxml-2.0`, `zlib`, `liblz4`, `gnutls`, `p11-kit-1`, `hogweed`, `nettle`, and `gmp` on Linux. The `-dev` packages above provide them on Ubuntu 24.04.
 
-You also need Rust (`router/rust-toolchain.toml` pins 1.91), pnpm (the version in the `packageManager` field of `package.json`), and Node.js 22 (the version CI uses).
+You also need Rust 1.92 or later (`router/rust-toolchain.toml` pins 1.91 for the backend alone), pnpm (the version in the `packageManager` field of `package.json`), and Node.js 22 (the version CI uses).
 
 | Command | What it does |
 |---|---|

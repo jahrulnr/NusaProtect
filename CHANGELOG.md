@@ -29,6 +29,12 @@ version and is not this package version.
   you change them. Existing settings are kept.
 - The app is smaller (11 MB instead of 24 MB) and opens about three times
   as fast.
+- Dependency updates. Rust: `tauri` 2.12.5 → 2.13.1, `env_logger` 0.11.10 →
+  0.11.11, and in the lock file `regex` 1.13.1, `md5` 0.8.1, `sha2` 0.11.1,
+  `whoami` 2.1.3. npm: `@tauri-apps/api` and `@tauri-apps/cli` 2.12.4 →
+  2.13.0, `vite` 8.3.5 → 8.4.0, `@vitejs/plugin-react` 5.2.0 → 6.3.0,
+  `@types/node` 26.6.6 → 26.6.11. MUI and Emotion are gone. The app now
+  needs Rust 1.92 to build.
 - `router/` is synced with GlobalProtect-openconnect 3.8.0. Sign-in now uses
   rustls instead of OpenSSL: portals that only offer TLS 1.0 or 1.1 are
   refused, and `--fix-openssl` no longer does anything. The SSL/TLS page in
