@@ -2,7 +2,7 @@
 //! line and the log; the window writes its own sentence for each kind.
 use gpapi::{
     auth::AuthenticationCancelled,
-    error::{PortalError, ServerTlsErrorKind},
+    error::{PortalError, ServerTlsError, ServerTlsErrorKind},
     utils::request::RequestIdentityError,
 };
 use serde::Serialize;
@@ -16,6 +16,8 @@ pub enum ErrorKind {
     Unreachable,
     /// The server's certificate is not trusted.
     Certificate,
+    /// The server only offers outdated encryption.
+    OutdatedTls,
     /// The server wants a client certificate, or the configured one is unusable.
     ClientCertificate,
     /// The server answered, but it is not a usable GlobalProtect portal.
@@ -33,6 +35,9 @@ pub enum ErrorKind {
 pub struct ApiError {
     pub kind: ErrorKind,
     pub detail: String,
+    /// The server that a certificate problem is about, and what is wrong.
+    pub server: Option<String>,
+    pub reason: Option<String>,
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -42,6 +47,8 @@ impl ApiError {
         Self {
             kind,
             detail: detail.into(),
+            server: None,
+            reason: None,
         }
     }
     pub fn service() -> Self {
@@ -80,6 +87,7 @@ impl From<anyhow::Error> for ApiError {
             match kind {
                 ServerTlsErrorKind::ClientCertificateRequired => ErrorKind::ClientCertificate,
                 ServerTlsErrorKind::Certificate => ErrorKind::Certificate,
+                ServerTlsErrorKind::Outdated => ErrorKind::OutdatedTls,
                 ServerTlsErrorKind::Other => ErrorKind::Unreachable,
             }
         } else if error.downcast_ref::<RequestIdentityError>().is_some() {
@@ -91,7 +99,12 @@ impl From<anyhow::Error> for ApiError {
                 None => ErrorKind::Other,
             }
         };
-        Self::new(kind, format!("{error:#}"))
+        let tls = error.downcast_ref::<ServerTlsError>();
+        Self {
+            server: tls.map(|tls| tls.server.trim_start_matches("https://").to_owned()),
+            reason: tls.and_then(|tls| tls.reason.clone()),
+            ..Self::new(kind, format!("{error:#}"))
+        }
     }
 }
 
@@ -112,6 +125,13 @@ mod tests {
             ApiError::from(anyhow::Error::new(RequestIdentityError::NoKey)).kind,
             ErrorKind::ClientCertificate
         );
+        let tls = ApiError::from(anyhow::Error::new(ServerTlsError {
+            server: "https://gateway.example.com".into(),
+            kind: ServerTlsErrorKind::Certificate,
+            reason: Some("it has expired".into()),
+        }));
+        assert_eq!(tls.kind, ErrorKind::Certificate);
+        assert_eq!(tls.server.as_deref(), Some("gateway.example.com"));
         let other = ApiError::from(anyhow::anyhow!("odd"));
         assert_eq!(other.clone().kind, ErrorKind::Other);
         assert_eq!(other.or(ErrorKind::SignIn).kind, ErrorKind::SignIn);

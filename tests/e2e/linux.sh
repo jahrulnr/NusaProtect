@@ -134,7 +134,7 @@ serve --impostor "$work/impostor/server.pem"
 echo "correct horse" | timeout 20 $client npclient connect "$host" --user tester --passwd-on-stdin > "$work/client.log" 2>&1 || true
 grep -q '/ssl-vpn/login.esp' "$work/server.log" || fail "never signed in to the gateway"
 if grep -q '/ssl-vpn/getconfig.esp' "$work/server.log"; then fail "gave the session to a server with another certificate"; fi
-grep -q 'not trusted' "$work/client.log" || fail "no reason for the refusal"
+grep -q "certificate of the gateway $host could not be verified" "$work/client.log" || fail "no reason for the refusal"
 ok "a gateway with an untrusted certificate never gets the session"
 kill "$server"
 serve
@@ -174,14 +174,16 @@ if [ "${1:-}" = --gui ]; then
   restored "disconnecting in the app"
   ok "the app disconnects and restores the network"
   # The new server knows nothing of the saved session, and wants a sign-in page.
+  # It also speaks no TLS but the one that many portals settle on.
   kill "$server"
-  serve --saml
+  serve --saml --tls12
   xdotool key Return
   for _ in $(seq 100); do [ "$(lookup intranet.corp.test)" = 10.77.1.10 ] && break; sleep 0.2; done
   shot app-5-company-sign-in
   [ "$(lookup intranet.corp.test)" = 10.77.1.10 ] || fail "no connection after the company sign-in page"
   grep -q '/company/done' "$work/server.log" || fail "the company page was not used"
-  ok "the app signs in on a page of the company"
+  grep '"tunnel-up"' "$work/server.log" | grep -q 'TLSv1.2.*ECDHE-RSA-AES256-GCM-SHA384' || fail "the tunnel does not use TLS 1.2"
+  ok "the app signs in on a page of the company, over TLS 1.2"
   xdotool key Tab space
   for _ in $(seq 50); do grep -q '"logout"' "$work/server.log" && break; sleep 0.2; done
   restored "disconnecting again"

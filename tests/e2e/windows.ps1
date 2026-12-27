@@ -169,9 +169,10 @@ try {
   Ok 'disconnecting restores routes and DNS'
 
   # The new server knows nothing of the saved session, and wants a sign-in page.
+  # It also speaks no TLS but the one that many portals settle on.
   Stop-Process -Id $server.Id -Force
   $server.WaitForExit()
-  Start-Gateway '--saml'
+  Start-Gateway '--saml', '--tls12'
   App 'key', 'Enter'
   App 'wait', 'Connected'
   if ((Get-Content $serverLog -Raw) -notmatch '/company/done') { throw 'The company page was not used.' }

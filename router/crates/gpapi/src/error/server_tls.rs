@@ -11,6 +11,9 @@ use super::PortalError;
 pub struct ServerTlsError {
   pub server: String,
   pub kind: ServerTlsErrorKind,
+  /// What is wrong with the certificate, as the end of a sentence.
+  #[serde(default)]
+  pub reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +21,8 @@ pub struct ServerTlsError {
 pub enum ServerTlsErrorKind {
   Certificate,
   ClientCertificateRequired,
+  /// The server offers no TLS version or cipher suite that is still accepted.
+  Outdated,
   Other,
 }
 
@@ -31,6 +36,10 @@ impl ServerTlsError {
     let error = anyhow::Error::new(Self {
       server: server.origin().ascii_serialization(),
       kind,
+      reason: rustls_error(error).and_then(|tls| match tls {
+        rustls::Error::InvalidCertificate(problem) => Some(certificate_problem(problem)),
+        _ => None,
+      }),
     });
     if has_client_identity && kind == ServerTlsErrorKind::ClientCertificateRequired {
       Some(error.context(
@@ -47,9 +56,16 @@ impl fmt::Display for ServerTlsError {
     let message = match self.kind {
       ServerTlsErrorKind::Certificate => "The server's certificate could not be verified",
       ServerTlsErrorKind::ClientCertificateRequired => "The server requires a client certificate",
+      ServerTlsErrorKind::Outdated => {
+        "The server only offers outdated encryption. It needs TLS 1.2 with ECDHE and AES-GCM, or TLS 1.3"
+      }
       ServerTlsErrorKind::Other => "A secure connection to the server could not be established",
     };
-    write!(f, "{message}: {}", self.server)
+    write!(f, "{message}: {}", self.server)?;
+    match &self.reason {
+      Some(reason) => write!(f, " ({reason})"),
+      None => Ok(()),
+    }
   }
 }
 
@@ -69,6 +85,47 @@ impl ServerTlsErrorKind {
         })
     })
   }
+}
+
+/// Says in words what is wrong with a certificate, as the end of a sentence.
+pub(crate) fn certificate_problem(problem: &rustls::CertificateError) -> String {
+  use rustls::CertificateError::*;
+  match problem {
+    UnknownIssuer => "its issuer is not trusted by this computer, or the server did not send the whole chain".into(),
+    Expired | ExpiredContext { .. } => "it has expired".into(),
+    NotValidYet | NotValidYetContext { .. } => "it is not valid yet".into(),
+    Revoked => "it was revoked".into(),
+    NotValidForNameContext { presented, .. } if presented.is_empty() => {
+      "it has only a common name, and needs a subject alternative name".into()
+    }
+    NotValidForNameContext { presented, .. } => format!("it is for {}", presented.join(", ")),
+    NotValidForName => "it is for another name".into(),
+    UnsupportedSignatureAlgorithmContext { .. } => "it is signed with an outdated method such as SHA-1".into(),
+    BadSignature => "its key is too short or its signature is wrong".into(),
+    Other(other) if other.to_string().contains("CaUsedAsEndEntity") || format!("{other:?}").contains("CaUsedAsEndEntity") => {
+      "it is the certificate of an authority, and a server needs one of its own".into()
+    }
+    other => other.to_string(),
+  }
+}
+
+/// The TLS library's own error inside an error of the HTTP client.
+fn rustls_error<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a rustls::Error> {
+  let mut source = Some(error);
+  while let Some(error) = source {
+    if let Some(tls) = error.downcast_ref::<rustls::Error>() {
+      return Some(tls);
+    }
+    source = next_source(error);
+  }
+  None
+}
+
+fn next_source<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + 'static)> {
+  error
+    .downcast_ref::<std::io::Error>()
+    .and_then(|error| error.get_ref().map(|inner| inner as &(dyn Error + 'static)))
+    .or_else(|| error.source())
 }
 
 pub(super) fn classify(error: &(dyn Error + 'static)) -> Option<ServerTlsErrorKind> {
@@ -95,13 +152,16 @@ fn classify_with_identity(error: &(dyn Error + 'static), has_client_identity: bo
           | rustls::AlertDescription::CertificateUnknown
           | rustls::AlertDescription::UnknownCA,
         ) if has_client_identity => ServerTlsErrorKind::ClientCertificateRequired,
+        rustls::Error::AlertReceived(
+          rustls::AlertDescription::HandshakeFailure
+          | rustls::AlertDescription::ProtocolVersion
+          | rustls::AlertDescription::InsufficientSecurity,
+        )
+        | rustls::Error::PeerIncompatible(_) => ServerTlsErrorKind::Outdated,
         _ => ServerTlsErrorKind::Other,
       });
     }
-    source = error
-      .downcast_ref::<std::io::Error>()
-      .and_then(|error| error.get_ref().map(|inner| inner as &(dyn Error + 'static)))
-      .or_else(|| error.source());
+    source = next_source(error);
   }
   None
 }
@@ -146,6 +206,26 @@ mod tests {
     let required = rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRequired);
     assert_eq!(classify(&required), Some(ServerTlsErrorKind::ClientCertificateRequired));
     assert_eq!(classify(&std::io::Error::other("certificate verify failed")), None);
+  }
+
+  #[test]
+  fn certificate_problems_are_named_with_the_server() {
+    let server = url::Url::parse("https://gateway.example.com/ssl-vpn/login.esp").unwrap();
+    let describe = |problem| {
+      ServerTlsError::from_request(&server, &rustls::Error::InvalidCertificate(problem), false)
+        .unwrap()
+        .to_string()
+    };
+    let expired = describe(rustls::CertificateError::Expired);
+    assert!(expired.contains("https://gateway.example.com (it has expired)"), "{expired}");
+    let other = describe(rustls::CertificateError::NotValidForNameContext {
+      expected: rustls::pki_types::ServerName::try_from("gateway.example.com").unwrap(),
+      presented: vec!["other.example.com".into()],
+    });
+    assert!(other.contains("it is for other.example.com"), "{other}");
+    let outdated = rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure);
+    let outdated = ServerTlsError::from_request(&server, &outdated, false).unwrap();
+    assert_eq!(ServerTlsErrorKind::from_error(&outdated), Some(ServerTlsErrorKind::Outdated));
   }
 
   #[test]
@@ -327,6 +407,7 @@ mod tests {
       ServerTlsError {
         server: "https://vpn.example.com".into(),
         kind: ServerTlsErrorKind::ClientCertificateRequired,
+        reason: None,
       }
       .into(),
     );

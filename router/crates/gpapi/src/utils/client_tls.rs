@@ -72,7 +72,13 @@ pub fn verify_server_certificates(server: &str, chain: &[Vec<u8>]) -> Result<(),
   rustls_platform_verifier::Verifier::new(provider)
     .and_then(|verifier| verifier.verify_server_cert(&leaf, &intermediates, &name, &[], UnixTime::now()))
     .map(|_| ())
-    .map_err(|error| error.to_string())
+    .map_err(|error| {
+      let problem = match &error {
+        rustls::Error::InvalidCertificate(problem) => crate::error::certificate_problem(problem),
+        other => other.to_string(),
+      };
+      format!("The certificate of the gateway {host} could not be verified: {problem}")
+    })
 }
 
 /// Equivalent to Reqwest's danger_accept_invalid_certs(true), used only when

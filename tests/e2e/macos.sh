@@ -53,7 +53,7 @@ serve() {
   python3 "$here/fake_gp_server.py" --listen "$address" --port 8443 --address "$host:8443" \
     --certificate "$work/server.pem" --hip-file "$work/hip.xml" "$@" > "$work/server.log" 2>&1 &
   server=$!
-  until_true 10 "the test gateway" grep -q listening "$work/server.log"
+  until_true 60 "the test gateway" grep -q listening "$work/server.log"
 }
 trap 'kill "$server" 2>/dev/null || true' EXIT
 serve
@@ -130,8 +130,9 @@ if press 'keystroke "x"' 2> "$work/keys.log"; then
   shot app-4-after-crash
   ok "a crash of the service restores routes and DNS"
   # The new server knows nothing of the saved session, and wants a sign-in page.
+  # It also speaks no TLS but the one that many portals settle on.
   kill "$server"
-  serve --saml
+  serve --saml --tls12
   sleep 3
   press 'key code 36'
   until_true 40 "the company page was used" grep -q /company/done "$work/server.log"

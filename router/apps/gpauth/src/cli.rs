@@ -346,6 +346,7 @@ mod tests {
     let tls = ServerTlsError {
       server: "https://vpn.example.com".into(),
       kind: ServerTlsErrorKind::Certificate,
+      reason: None,
     };
     let outcome = auth_outcome(Err(anyhow::Error::new(tls).context("retry failed")), None);
     assert_eq!(

@@ -38,6 +38,8 @@ struct TunnelInput {
 struct PreparedTunnel {
   vpn: Arc<Vpn>,
   script_tun: Option<super::script_tun::PreparedScriptTun>,
+  /// Why the gateway's certificate was refused.
+  refusal: Arc<std::sync::OnceLock<String>>,
 }
 
 /// The accepted attempt owns cleanup through fallible setup. Non-tunnel workers
@@ -175,6 +177,7 @@ pub(super) fn spawn(
                     events.clone(),
                   )
                   .await;
+                  failure = prepared.refusal.get().cloned();
                 }
               }
               Ok(Err(error)) => {
@@ -284,9 +287,15 @@ fn prepare_tunnel(input: TunnelInput, cancellation: &CancellationToken) -> anyho
     }
   };
   let server = member.gateway.server().to_owned();
+  let refusal = Arc::new(std::sync::OnceLock::new());
+  let refused = refusal.clone();
   let vpn = Arc::new(
     builder
-      .certificate_verifier(move |chain| gpapi::utils::verify_server_certificates(&server, chain))
+      .certificate_verifier(move |chain| {
+        gpapi::utils::verify_server_certificates(&server, chain).inspect_err(|reason| {
+          let _ = refused.set(reason.clone());
+        })
+      })
       .user_agent(args.user_agent())
       .os(args.openconnect_os())
       .os_version(args.os_version())
@@ -327,7 +336,11 @@ fn prepare_tunnel(input: TunnelInput, cancellation: &CancellationToken) -> anyho
       }
     });
   }
-  Ok(PreparedTunnel { vpn, script_tun })
+  Ok(PreparedTunnel {
+    vpn,
+    script_tun,
+    refusal,
+  })
 }
 
 async fn run_tunnel(

@@ -472,6 +472,7 @@ mod tests {
       Some(&ServerTlsError {
         server: "https://vpn.example.com:8443".into(),
         kind: ServerTlsErrorKind::Certificate,
+        reason: None,
       })
     );
   }

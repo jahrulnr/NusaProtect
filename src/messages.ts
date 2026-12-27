@@ -21,8 +21,13 @@ export function explain(error: ApiError, portal: string): Message {
       };
     case "certificate":
       return {
-        title: "This server's identity can't be verified",
-        help: "Its certificate is not trusted by this computer, so NusaProtect did not send your password. Check the address, or ask your IT team for their certificate.",
+        title: `Can't verify ${error.server || "this server"}`,
+        help: `NusaProtect sent it nothing, because of its certificate: ${error.reason || "this computer does not trust it"}. Check the address, or show this to your IT team.`,
+      };
+    case "outdatedTls":
+      return {
+        title: `${error.server || "The server"} uses outdated encryption`,
+        help: "NusaProtect needs TLS 1.2 with ECDHE and AES-GCM, or TLS 1.3. Your IT team can turn that on for the portal and the gateways.",
       };
     case "clientCertificate":
       return {
@@ -47,7 +52,12 @@ export function explain(error: ApiError, portal: string): Message {
   }
 }
 
-export const connectionLost = (reason: string | null): ApiError => ({ kind: "other", detail: reason ?? "" });
+export function connectionLost(detail: string | null): ApiError {
+  // The service refuses a gateway in these words.
+  const refused = /^The certificate of the gateway (\S+) could not be verified: (.+)$/s.exec(detail ?? "");
+  if (refused) return { kind: "certificate", detail: refused[0], server: refused[1], reason: refused[2] };
+  return { kind: "other", detail: detail ?? "" };
+}
 
 export const STEPS: Record<Step, { title: string; help: string }> = {
   contacting: { title: "Contacting the portal", help: "Checking how this server wants you to sign in." },

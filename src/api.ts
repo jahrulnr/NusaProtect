@@ -72,6 +72,7 @@ export type ErrorKind =
   | "service"
   | "unreachable"
   | "certificate"
+  | "outdatedTls"
   | "clientCertificate"
   | "portal"
   | "signIn"
@@ -82,6 +83,9 @@ export type ErrorKind =
 export interface ApiError {
   kind: ErrorKind;
   detail: string;
+  /** The server that a certificate problem is about, and what is wrong. */
+  server?: string | null;
+  reason?: string | null;
 }
 
 export interface OsDefaults {

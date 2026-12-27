@@ -189,6 +189,7 @@ mod tests {
     ServerTlsError {
       server: "https://vpn.example.com".into(),
       kind: ServerTlsErrorKind::Certificate,
+      reason: None,
     }
   }
 
@@ -247,6 +248,7 @@ mod tests {
     let error = ServerTlsError {
       server: "https://vpn.example.com".into(),
       kind: ServerTlsErrorKind::Other,
+      reason: None,
     };
     assert!(retry_hints(&anyhow!(error), &TestArgs::default()).is_empty());
   }

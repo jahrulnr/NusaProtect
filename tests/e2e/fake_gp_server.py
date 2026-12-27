@@ -276,7 +276,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send("", 502)
         self.close_connection = True
         self.connection.sendall(b"START_TUNNEL")
-        self.server.log("tunnel-up")
+        self.server.log("tunnel-up", tls=self.connection.version(), cipher=self.connection.cipher()[0])
         try:
             while True:
                 header = self.rfile.read(HEADER.size)
@@ -301,6 +301,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     lock = threading.Lock()
+
+    def server_bind(self):
+        # Without the name lookup of HTTPServer, which can take half a minute.
+        socketserver.TCPServer.server_bind(self)
 
     def log(self, event, **details):
         line = json.dumps({"at": round(time.time(), 3), "event": event, **details})
@@ -334,6 +338,7 @@ def main():
     parser.add_argument("--gateways", nargs="+", default=["Test gateway"])
     parser.add_argument("--code", action="store_true", help="also ask for a one-time code")
     parser.add_argument("--saml", action="store_true", help="sign in on a page of the company, not with a password")
+    parser.add_argument("--tls12", action="store_true", help="only TLS 1.2 with ECDHE-RSA-AES256-GCM-SHA384 on P-256")
     parser.add_argument("--impostor", help="certificate for every connection after sign-in, like an attacker's")
     parser.add_argument("--public-dns", metavar="ADDRESS", help="also be the everyday resolver at this address")
     parser.add_argument("--hip-file", help="where to keep the last device report")
@@ -341,6 +346,10 @@ def main():
     server = Server((options.listen, options.port), Handler)
     server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.context.load_cert_chain(options.certificate)
+    if options.tls12:
+        server.context.maximum_version = ssl.TLSVersion.TLSv1_2
+        server.context.set_ciphers("ECDHE-RSA-AES256-GCM-SHA384")
+        server.context.set_ecdh_curve("prime256v1")
     server.impostor, server.signed_in = None, False
     if options.impostor:
         server.impostor = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

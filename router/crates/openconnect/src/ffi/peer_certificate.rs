@@ -51,7 +51,7 @@ pub(crate) unsafe extern "C" fn verify_peer_certificate(
   match result {
     Ok(Ok(())) => 0,
     Ok(Err(reason)) => {
-      log::error!("The gateway certificate is not trusted: {reason}");
+      log::error!("Refused the gateway: {reason}");
       -libc::EINVAL
     }
     Err(_) => {
