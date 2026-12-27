@@ -245,18 +245,42 @@ fn external_termination_and_suspend_resume_restore_terminal() {
   fixture.finish();
 }
 
+/// The compiled nix crate and every folder that holds libraries. Cargo keeps
+/// them all in `deps`, newer versions in `build/<crate>/<hash>/out`.
+fn nix_library() -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
+  let executable = std::env::current_exe().unwrap();
+  let own = executable.parent().unwrap();
+  let entries = |path: &std::path::Path| {
+    std::fs::read_dir(path)
+      .into_iter()
+      .flatten()
+      .filter_map(Result::ok)
+      .map(|entry| entry.path())
+      .collect::<Vec<_>>()
+  };
+  let mut folders = vec![own.to_path_buf()];
+  if own.ends_with("out") {
+    let build = own.ancestors().nth(3).unwrap();
+    folders.extend(
+      entries(build)
+        .iter()
+        .flat_map(|package| entries(package))
+        .map(|hash| hash.join("out")),
+    );
+  }
+  let is_library = |path: &std::path::PathBuf| path.extension().is_some_and(|ext| ext == "rlib");
+  folders.retain(|folder| entries(folder).iter().any(is_library));
+  let nix = folders
+    .iter()
+    .flat_map(|folder| entries(folder))
+    .find(|path| is_library(path) && path.file_name().unwrap().to_string_lossy().starts_with("libnix-"))
+    .expect("compiled nix rlib");
+  (nix, folders)
+}
+
 #[test]
 fn actual_panic_hook_restores_terminal_with_panic_abort() {
-  let dependencies = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
-  let nix = std::fs::read_dir(&dependencies)
-    .unwrap()
-    .filter_map(Result::ok)
-    .map(|entry| entry.path())
-    .find(|path| {
-      path.file_name().unwrap().to_string_lossy().starts_with("libnix-")
-        && path.extension().is_some_and(|ext| ext == "rlib")
-    })
-    .expect("compiled nix rlib");
+  let (nix, dependencies) = nix_library();
   let directory = tempfile::tempdir().unwrap();
   let binary = directory.path().join("dashboard-abort");
   let build = Command::new("rustc")
@@ -267,8 +291,11 @@ fn actual_panic_hook_restores_terminal_with_panic_abort() {
     ))
     .arg("--extern")
     .arg(format!("nix={}", nix.display()))
-    .arg("-L")
-    .arg(format!("dependency={}", dependencies.display()))
+    .args(
+      dependencies
+        .iter()
+        .flat_map(|directory| ["-L".to_string(), format!("dependency={}", directory.display())]),
+    )
     .arg("-o")
     .arg(&binary)
     .output()

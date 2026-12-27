@@ -9,7 +9,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy  # not reachable from the namespace
-client="ip netns exec np-client"
+client="ip netns exec np-client $work/laptop"
 host=vpn.nusaprotect.test
 fail() { echo "FAILED: $*" >&2; tail -n 40 "$work"/*.log >&2 || true; exit 1; }
 ok() { echo "ok: $*"; }
@@ -24,6 +24,21 @@ cleanup() {
   rm -rf /etc/netns/np-client "$work"
 }
 trap cleanup EXIT
+
+# A network namespace still shares the resolver service and the system bus of
+# the host, whose name servers the namespace cannot reach. Hide both.
+cat > "$work/laptop" <<'END'
+#!/bin/bash
+if [ -d /run/systemd/resolve ]; then
+  mount -t tmpfs none /run/systemd/resolve
+  touch /run/systemd/resolve/resolv.conf /run/systemd/resolve/stub-resolv.conf
+  mount --bind /etc/netns/np-client/resolv.conf /run/systemd/resolve/resolv.conf
+  mount --bind /etc/netns/np-client/resolv.conf /run/systemd/resolve/stub-resolv.conf
+fi
+[ ! -d /run/dbus ] || mount -t tmpfs none /run/dbus
+exec "$@"
+END
+chmod 755 "$work/laptop"
 
 ip netns add np-client
 ip netns add np-net
