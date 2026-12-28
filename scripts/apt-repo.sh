@@ -39,14 +39,15 @@ install -d "$repo/$pool/main/n/nusaprotect"
 install -m 644 "$deb" "$repo/$pool/main/n/nusaprotect/$name"
 install -m 644 "$root/packaging/apt/nusaprotect.gpg" "$repo/nusaprotect.gpg"
 
-# Every architecture that apt may ask for gets its list, even an empty one.
+# Every architecture that apt may ask for gets its list, even an empty one, and
+# every version stays in it, so that an older one can be installed again.
 architectures="amd64 arm64"
 (
   cd "$repo"
   for arch in $architectures; do
     list="dists/$suite/main/binary-$arch"
     install -d "$list"
-    dpkg-scanpackages --arch "$arch" "$pool" /dev/null > "$list/Packages"
+    dpkg-scanpackages --multiversion --arch "$arch" "$pool" /dev/null > "$list/Packages"
     gzip -9n -c "$list/Packages" > "$list/Packages.gz"
   done
 )

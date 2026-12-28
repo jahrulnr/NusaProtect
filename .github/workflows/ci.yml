@@ -365,10 +365,87 @@ jobs:
       - name: Unit tests
         run: cargo test --manifest-path router/Cargo.toml -p gpvpnc -p allowroute -p gphip -p gpapi --no-fail-fast
 
+  package:
+    name: Pack the release
+    # Runs for every change, so that a release does not find out on its own
+    # that a file is missing. Only the job after this one publishes.
+    needs: [build-backend, build-frontend, windows, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nusaprotect-*
+          path: artifacts
+      - name: Extract release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          make check-version
+          mkdir release
+          awk -v version="$(tr -d '[:space:]' < VERSION)" '
+            $0 ~ "^## \\[" version "\\]( |$)" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "The changelog section for $(cat VERSION) is empty" >&2
+            exit 1
+          fi
+          cat release-notes.md
+      - name: Build debs and collect installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          for variant in latest ubuntu22; do
+            for target in x86_64:amd64 aarch64:arm64; do
+              machine=${target%:*} arch=${target#*:}
+              unpacked="unpacked/$variant-$arch"
+              mkdir -p "$unpacked"
+              tar -xzf "artifacts/nusaprotect-backend-linux-$machine-$variant/nusaprotect-backend-linux-$machine.tar.gz" -C "$unpacked"
+              suffix=
+              if [ "$variant" = ubuntu22 ]; then suffix=_ubuntu22; fi
+              scripts/package-deb.sh \
+                --version "$version" \
+                --arch "$arch" \
+                --backend-dir "$unpacked" \
+                --gui "artifacts/nusaprotect-gui-linux-$machine-$variant/nusaprotect" \
+                --output "release/nusaprotect_${version}${suffix}_${arch}.deb"
+            done
+          done
+          for system in windows-x64-setup.exe windows-arm64-setup.exe macos-arm64.pkg macos-x86_64.pkg; do
+            cp artifacts/nusaprotect-*/"NusaProtect_${version}_$system" release/
+          done
+          (cd release && sha256sum -- *.deb *.exe *.pkg | tee SHA256SUMS)
+      - name: Upgrade from the published version with apt, and go back
+        shell: bash
+        env:
+          REMOTE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends dpkg-dev
+          if git ls-remote --exit-code --heads "$REMOTE" gh-pages >/dev/null; then
+            git clone --quiet --depth 1 --branch gh-pages "$REMOTE" "$RUNNER_TEMP/apt"
+          else
+            mkdir "$RUNNER_TEMP/apt"
+          fi
+          sudo tests/e2e/apt.sh "$(tr -d '[:space:]' < VERSION)" release "$RUNNER_TEMP/apt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            release
+            release-notes.md
+
   publish:
     name: Publish the release
     # Every package is installed and tried before any of them is published.
-    needs: [build-backend, build-frontend, unit-tests, test-linux, windows, macos]
+    needs: [package, unit-tests, test-linux]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -381,8 +458,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
-          pattern: nusaprotect-*
-          path: artifacts
+          name: release
       - name: Read package version
         id: release
         shell: bash
@@ -405,48 +481,6 @@ jobs:
           else
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Extract release notes
-        if: steps.tag_check.outputs.should_publish == 'true'
-        env:
-          VERSION: ${{ steps.release.outputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          awk -v version="$VERSION" '
-            $0 ~ "^## \\[" version "\\]( |$)" { found=1; next }
-            found && /^## \[/ { exit }
-            found { print }
-          ' CHANGELOG.md > release-notes.md
-          if [ ! -s release-notes.md ]; then
-            echo "The changelog section for $VERSION is empty" >&2
-            exit 1
-          fi
-      - name: Build debs and collect installers
-        if: steps.tag_check.outputs.should_publish == 'true'
-        env:
-          VERSION: ${{ steps.release.outputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p .build
-          for variant in latest ubuntu22; do
-            for target in x86_64:amd64 aarch64:arm64; do
-              machine=${target%:*} arch=${target#*:}
-              unpacked="artifacts/unpacked/$variant-$arch"
-              mkdir -p "$unpacked"
-              tar -xzf "artifacts/nusaprotect-backend-linux-$machine-$variant/nusaprotect-backend-linux-$machine.tar.gz" -C "$unpacked"
-              suffix=
-              if [ "$variant" = ubuntu22 ]; then suffix=_ubuntu22; fi
-              scripts/package-deb.sh \
-                --version "$VERSION" \
-                --arch "$arch" \
-                --backend-dir "$unpacked" \
-                --gui "artifacts/nusaprotect-gui-linux-$machine-$variant/nusaprotect" \
-                --output ".build/nusaprotect_${VERSION}${suffix}_${arch}.deb"
-            done
-          done
-          cp artifacts/nusaprotect-windows-*/*.exe artifacts/nusaprotect-macos-*/*.pkg .build/
-          (cd .build && sha256sum -- *.deb *.exe *.pkg > SHA256SUMS)
       - name: Publish apt repository
         if: steps.tag_check.outputs.should_publish == 'true'
         env:
@@ -472,8 +506,8 @@ jobs:
             git init -b gh-pages "$repo"
           fi
           for arch in amd64 arm64; do
-            scripts/apt-repo.sh --deb ".build/nusaprotect_${VERSION}_${arch}.deb" --suite stable --repo "$repo" --key "$key"
-            scripts/apt-repo.sh --deb ".build/nusaprotect_${VERSION}_ubuntu22_${arch}.deb" --suite jammy --repo "$repo" --key "$key"
+            scripts/apt-repo.sh --deb "release/nusaprotect_${VERSION}_${arch}.deb" --suite stable --repo "$repo" --key "$key"
+            scripts/apt-repo.sh --deb "release/nusaprotect_${VERSION}_ubuntu22_${arch}.deb" --suite jammy --repo "$repo" --key "$key"
           done
           git -C "$repo" add -A
           git -C "$repo" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
@@ -492,7 +526,7 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$TAG" \
-            .build/*.deb .build/*.exe .build/*.pkg .build/SHA256SUMS \
+            release/*.deb release/*.exe release/*.pkg release/SHA256SUMS \
             --target "${GITHUB_SHA}" \
             --title "NusaProtect v${VERSION}" \
             --notes-file release-notes.md

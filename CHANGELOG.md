@@ -11,6 +11,8 @@ version and is not this package version.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
 
 - Windows (x64 and arm64) and macOS 15 or later (Apple silicon and Intel),
@@ -61,6 +63,9 @@ version and is not this package version.
   shown, and portals that issue no cookie failed with a password.
 - "External browser" silently fell back in the `.deb`, because the package
   lacked the helper.
+- The apt repository offered only the newest version. It now keeps the older
+  ones, so `sudo apt install --allow-downgrades nusaprotect=0.1.3` goes
+  back.
 
 ## [0.1.3] - 2026-11-05
 
