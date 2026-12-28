@@ -2,9 +2,11 @@ Origin: NusaProtect
 Label: NusaProtect
 Suite: stable
 Codename: stable
-Architectures: amd64
+Architectures: amd64 arm64
 Components: main
-Date: Thu, 05 Nov 2026 14:33:27 +0000
+Date: Mon, 28 Dec 2026 01:07:06 +0000
 SHA256:
- e12a959e1485729a2f107ffafe694c041ce018d7c0c9805a07d6bbfb7bfadaf4     1021 main/binary-amd64/Packages
- ff2c58b61e985cc8e082001a4df490c7d9cebd21d44f79696cd011926ac3481b      642 main/binary-amd64/Packages.gz
+ ac8ae8da1cc44dc377572ba98e4df2043ad25fb5a7b39e8d76311e3b7e356bde     5106 main/binary-amd64/Packages
+ 26db7fc4b8026c8f7481bf33ff511ab77dad3868b9463ca2612435bb535193cb     1116 main/binary-amd64/Packages.gz
+ a6de0b82278ea1143654f0e44d30ce36d86df9c5affa1eba28036fb891715127     1022 main/binary-arm64/Packages
+ 4f532187cc6a9d05c6216b81b6e4c7a793909a8412eba0195d4d147946851710      643 main/binary-arm64/Packages.gz

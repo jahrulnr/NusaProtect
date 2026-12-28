@@ -5,25 +5,27 @@ Origin: NusaProtect
 Label: NusaProtect
 Suite: stable
 Codename: stable
-Architectures: amd64
+Architectures: amd64 arm64
 Components: main
-Date: Thu, 05 Nov 2026 14:33:27 +0000
+Date: Mon, 28 Dec 2026 01:07:06 +0000
 SHA256:
- e12a959e1485729a2f107ffafe694c041ce018d7c0c9805a07d6bbfb7bfadaf4     1021 main/binary-amd64/Packages
- ff2c58b61e985cc8e082001a4df490c7d9cebd21d44f79696cd011926ac3481b      642 main/binary-amd64/Packages.gz
+ ac8ae8da1cc44dc377572ba98e4df2043ad25fb5a7b39e8d76311e3b7e356bde     5106 main/binary-amd64/Packages
+ 26db7fc4b8026c8f7481bf33ff511ab77dad3868b9463ca2612435bb535193cb     1116 main/binary-amd64/Packages.gz
+ a6de0b82278ea1143654f0e44d30ce36d86df9c5affa1eba28036fb891715127     1022 main/binary-arm64/Packages
+ 4f532187cc6a9d05c6216b81b6e4c7a793909a8412eba0195d4d147946851710      643 main/binary-arm64/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iQIzBAEBCgAdFiEEvZElZu//8Wk7ekX/6fW1eKu6vW0FAmrsk7cACgkQ6fW1eKu6
-vW0ubBAAmQHFfV+SVF0EqhvJeO4cE87hrzHu6C0qCxW/vGXVZlrvAWdmr88L3zR8
-OQ+3HVR+P8Vdty/t4W+bCKiuu1ms785/pMrzcd0OuY9H/93F2rqpb4/zcPX4sFMc
-+uHthZdhS7qnyb/iqb6NiS8TvEAGaN7gNhSDp+hdzhWjDZOms1aJSqJ+Lg30SMce
-zv+M97FTHA2ACptLvs0hnXjQeUoC/alZfiueO2UGeziGINqHs6UzH1DTWrsZCr/n
-yULLZiRFqCeBhP5cZfttG3212sSylJoBzULtbTNsEY0/RyPdpxFLC85PDGO4qDp/
-AGixS6yMnDpAA6+um66qRDl/g+k1NYPUefjsHw5R5hblfJlqTXYfcNJuM7N+dcv6
-POEnPkUeGJgiXR8d0WRvQzJw8VsYgoJsS/8hb9KrGfuTLIDYVD5k7DiXbYAnvQvi
-fLethPjJQDwcT2Ux9h7s4gtHu2gHUHKvUC98QD7DPSQvCFNib9T2Ab1eZX6FkbwS
-8coZn+1E6cUbHykwcA34bo3bk6hEXROybt68LdRsVGoWg78bjz/Qvv34Qw322aQI
-W0YmJQAOo3fFCVDJGjG0ikdHspQfz/Z0ctmky7faBMvW4Ox7E1YWyzNzqHgDFF9Y
-2q7ADyOW7pZm2varWqBX17EdwRP5EcUAENyfK26EMj1IkqDLz5w=
-=/gE3
+iQIzBAEBCgAdFiEEvZElZu//8Wk7ekX/6fW1eKu6vW0FAmsxtjoACgkQ6fW1eKu6
+vW1Lbg/9HEoMXG2ihYA5d2SZ9tuaZtEg+oBUw3Kg/vEgMcWu/Q6QVLTpvNFLbcpp
+sfxZwecX/gkKnveDjNI94Twp7PBfL3WqTkwE8J6naaCyrNC2dEV38rcftWHkaqFR
+I2qNYClX9Vae7/bY61xSlAOqYlbjUK8Jy5gruJpZSSs6EIyJky3TnddBUboWOBij
+8svkXlvk+9dibvH3BL2gUjKlmaC+XA7KWUTagJgWocoACui9TVCHrPiCAv0tqzMc
+1hTztdSA6LmLOMkG0ZWzFaDcTas1P/RRjXlHi/n33OJbltyXyZQnBlEzNxovZmKd
+Bk3KHw+xxdENfTWT+X7SsRh8JSo8OdSoD2zH04Kq33jB4+81afa9BFxvEFa0RGyn
+OZVqN0auzjYZB4uYDrHHkIMH/Tw+O93Rdqip5EDzbFV3fIGCkTDONWB4X4TmXkLt
+xLiVUuWjJnSQl46BUA0txaohrvj5iLc9aKt2kIz0tGGwzJGMmCyMKEfQ1A3T4CYu
+nR5fChH0HjnKHNU3/LMx5S3gzvBj5VTnFSUYJ6x1zs5CgTA/Srwwf15umJOyfa99
+3pTdIEelFXHQbSice4Le84yrvQzeZg3t1CzPtlF1bqywtpaJ2gLjSyFz1Yi9WdqZ
+rN6IU4XBi/rQjh88uxUcmQRg76kwqGGJlZw6hzjmIFLd6bXA1HE=
+=i5bj
 -----END PGP SIGNATURE-----

@@ -2,9 +2,11 @@ Origin: NusaProtect
 Label: NusaProtect
 Suite: jammy
 Codename: jammy
-Architectures: amd64
+Architectures: amd64 arm64
 Components: main
-Date: Thu, 05 Nov 2026 14:33:28 +0000
+Date: Mon, 28 Dec 2026 01:07:07 +0000
 SHA256:
- 61914d70fcccd74a36b236bd8b4b6b37b649417c5ef15d875f251601801ac8c9     1036 main/binary-amd64/Packages
- 0fc357e7f2163527aa10219394a9c4d4dcbf79cea263a11672c2ef65da621dc9      655 main/binary-amd64/Packages.gz
+ f0a020fdefaf4546d14bd264bca6d6e98bf9b6b548eb3084ac91c91a62e15d54     4145 main/binary-amd64/Packages
+ 8d162f9a6304485080fb8e1115ae49421d5a68d10e9ad71ec91345e6823df8d8     1024 main/binary-amd64/Packages.gz
+ 8fc319c9b2eae8560061f90e1197c09272bfdb9e33c921d80b9a2fa71225c015     1037 main/binary-arm64/Packages
+ b82a82a0aca5e3e5cf7cf45a6f609e345c1f46f8e44b3399ce82717ba01247a9      654 main/binary-arm64/Packages.gz
