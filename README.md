@@ -88,7 +88,7 @@ Once the apt source is configured, later versions install with `sudo apt update 
 curl -fsSL https://raw.githubusercontent.com/jahrulnr/NusaProtect/master/install.sh | NUSAPROTECT_RELEASE=v<version> bash
 ```
 
-Packages exist for amd64 and arm64.
+Packages exist for amd64 and arm64. The repository keeps older versions, so `sudo apt install --allow-downgrades nusaprotect=<version>` goes back to one, for example `0.1.3`.
 
 > **Note:** NusaProtect installs `/usr/bin/npclient`, `npservice`, `npauth`, and `npgui`, so it can sit beside upstream `globalprotect-openconnect` without file conflicts.
 
